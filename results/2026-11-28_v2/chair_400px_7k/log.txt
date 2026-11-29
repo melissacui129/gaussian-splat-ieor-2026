@@ -1,0 +1,126 @@
+args: {"source": "data/nerf_synthetic/chair", "model_path": "output/v2_chair_r2_7k", "white_background": true, "resolution": 2.0, "iterations": 7000, "init_prims": 2000, "max_prims": 8000, "attention": "exact", "d_qk": 16, "hidden": 16, "z_bins": 32, "rf_features": 32, "sh_degree": 3, "samples": 8, "max_hits": 64, "patch_tiles": 4, "lambda_dssim": 0.2, "densify_from": 300, "densify_until": 0.6, "densify_interval": 150, "densify_frac": 0.05, "opacity_reset_interval": 0, "attn_lr": 0.002, "test_every": 1, "seed": 0}
+train views 100, test views 200, 400x400, extent 5.250
+init: 2000 points from space carving
+[1/7000] loss -0.0000 | prims 2000 | hits/px 0.1 | sh 0 | 0.0 min
+[100/7000] loss 0.0708 | prims 2000 | hits/px 0.7 | sh 0 | 0.1 min
+[200/7000] loss 0.0859 | prims 2000 | hits/px 392.8 | sh 0 | 0.3 min
+[300] densify/prune: 2000 -> 2100 primitives
+[300/7000] loss 0.0843 | prims 2100 | hits/px 183.2 | sh 0 | 0.4 min
+[400/7000] loss 0.0772 | prims 2100 | hits/px 11.9 | sh 0 | 0.6 min
+[450] densify/prune: 2100 -> 2205 primitives
+[500/7000] loss 0.0655 | prims 2205 | hits/px 85.1 | sh 0 | 0.8 min
+[600] densify/prune: 2205 -> 2315 primitives
+[600/7000] loss 0.0470 | prims 2315 | hits/px 0.9 | sh 0 | 1.0 min
+[700/7000] loss 0.0613 | prims 2315 | hits/px 1.4 | sh 0 | 1.2 min
+[750] densify/prune: 2315 -> 2430 primitives
+[800/7000] loss 0.0724 | prims 2430 | hits/px 6.8 | sh 0 | 1.4 min
+[900] densify/prune: 2430 -> 2551 primitives
+[900/7000] loss 0.0649 | prims 2551 | hits/px 81.6 | sh 0 | 1.6 min
+[1000/7000] loss 0.0688 | prims 2551 | hits/px 0.0 | sh 1 | 1.8 min
+[1050] densify/prune: 2551 -> 2678 primitives
+[1100/7000] loss 0.0611 | prims 2678 | hits/px 19.2 | sh 1 | 2.0 min
+[1200] densify/prune: 2678 -> 2809 primitives
+[1200/7000] loss 0.0402 | prims 2809 | hits/px 0.4 | sh 1 | 2.4 min
+[1300/7000] loss 0.0560 | prims 2809 | hits/px 0.1 | sh 1 | 2.6 min
+[1350] densify/prune: 2809 -> 2949 primitives
+[1400/7000] loss 0.0479 | prims 2949 | hits/px 11.6 | sh 1 | 2.9 min
+[1500] densify/prune: 2949 -> 3096 primitives
+[1500/7000] loss 0.0792 | prims 3096 | hits/px 234.8 | sh 1 | 3.2 min
+[1600/7000] loss 0.0669 | prims 3096 | hits/px 3.4 | sh 1 | 3.4 min
+[1650] densify/prune: 3096 -> 3250 primitives
+[1700/7000] loss 0.0551 | prims 3250 | hits/px 25.9 | sh 1 | 3.6 min
+[1800] densify/prune: 3250 -> 3409 primitives
+[1800/7000] loss 0.0587 | prims 3409 | hits/px 235.2 | sh 1 | 3.8 min
+[1900/7000] loss 0.0561 | prims 3409 | hits/px 105.4 | sh 1 | 4.0 min
+[1950] densify/prune: 3409 -> 3578 primitives
+[2000/7000] loss 0.0570 | prims 3578 | hits/px 8.2 | sh 2 | 4.2 min
+[2100] densify/prune: 3578 -> 3756 primitives
+[2100/7000] loss 0.0714 | prims 3756 | hits/px 108.6 | sh 2 | 4.4 min
+[2200/7000] loss 0.0472 | prims 3756 | hits/px 0.6 | sh 2 | 4.6 min
+[2250] densify/prune: 3756 -> 3942 primitives
+[2300/7000] loss 0.0436 | prims 3942 | hits/px 284.8 | sh 2 | 4.8 min
+[2400] densify/prune: 3942 -> 4139 primitives
+[2400/7000] loss 0.0777 | prims 4139 | hits/px 37.7 | sh 2 | 5.0 min
+[2500/7000] loss 0.0509 | prims 4139 | hits/px 115.6 | sh 2 | 5.2 min
+[2550] densify/prune: 4139 -> 4345 primitives
+[2600/7000] loss 0.0414 | prims 4345 | hits/px 30.5 | sh 2 | 5.4 min
+[2700] densify/prune: 4345 -> 4562 primitives
+[2700/7000] loss 0.0626 | prims 4562 | hits/px 179.9 | sh 2 | 5.6 min
+[2800/7000] loss 0.0625 | prims 4562 | hits/px 244.0 | sh 2 | 5.8 min
+[2850] densify/prune: 4562 -> 4790 primitives
+[2900/7000] loss 0.0633 | prims 4790 | hits/px 1.6 | sh 2 | 6.0 min
+[3000] densify/prune: 4790 -> 5029 primitives
+[3000/7000] loss 0.0634 | prims 5029 | hits/px 7.2 | sh 3 | 6.2 min
+[3100/7000] loss 0.0404 | prims 5029 | hits/px 0.0 | sh 3 | 6.4 min
+[3150] densify/prune: 5029 -> 5280 primitives
+[3200/7000] loss 0.0597 | prims 5280 | hits/px 23.2 | sh 3 | 6.7 min
+[3300] densify/prune: 5280 -> 5540 primitives
+[3300/7000] loss 0.0483 | prims 5540 | hits/px 0.6 | sh 3 | 6.9 min
+[3400/7000] loss 0.0607 | prims 5540 | hits/px 38.0 | sh 3 | 7.1 min
+[3450] densify/prune: 5540 -> 5816 primitives
+[3500/7000] loss 0.0765 | prims 5816 | hits/px 227.7 | sh 3 | 7.3 min
+[3600] densify/prune: 5816 -> 6105 primitives
+[3600/7000] loss 0.0386 | prims 6105 | hits/px 0.0 | sh 3 | 7.6 min
+[3700/7000] loss 0.0719 | prims 6105 | hits/px 11.3 | sh 3 | 7.9 min
+[3750] densify/prune: 6105 -> 6409 primitives
+[3800/7000] loss 0.0615 | prims 6409 | hits/px 1.1 | sh 3 | 8.1 min
+[3900] densify/prune: 6409 -> 6729 primitives
+[3900/7000] loss 0.0457 | prims 6729 | hits/px 5.9 | sh 3 | 8.4 min
+[4000/7000] loss 0.0364 | prims 6729 | hits/px 0.0 | sh 3 | 8.7 min
+[4050] densify/prune: 6729 -> 7063 primitives
+[4100/7000] loss 0.0593 | prims 7063 | hits/px 0.0 | sh 3 | 9.7 min
+[4200] densify/prune: 7063 -> 7415 primitives
+[4200/7000] loss 0.0286 | prims 7415 | hits/px 0.1 | sh 3 | 11.1 min
+[4300/7000] loss 0.0282 | prims 7415 | hits/px 0.0 | sh 3 | 12.3 min
+[4400/7000] loss 0.0511 | prims 7415 | hits/px 0.0 | sh 3 | 13.7 min
+[4500/7000] loss 0.0624 | prims 7415 | hits/px 0.0 | sh 3 | 15.1 min
+[4600/7000] loss 0.0490 | prims 7415 | hits/px 0.0 | sh 3 | 16.3 min
+[4700/7000] loss 0.0357 | prims 7415 | hits/px 25.9 | sh 3 | 17.5 min
+[4800/7000] loss 0.0360 | prims 7415 | hits/px 0.0 | sh 3 | 18.7 min
+[4900/7000] loss 0.0589 | prims 7415 | hits/px 226.9 | sh 3 | 20.1 min
+[5000/7000] loss 0.0524 | prims 7415 | hits/px 0.1 | sh 3 | 21.4 min
+[5100/7000] loss 0.0584 | prims 7415 | hits/px 0.0 | sh 3 | 22.7 min
+[5200/7000] loss 0.0463 | prims 7415 | hits/px 0.0 | sh 3 | 24.0 min
+[5300/7000] loss 0.0530 | prims 7415 | hits/px 309.2 | sh 3 | 25.4 min
+[5400/7000] loss 0.0458 | prims 7415 | hits/px 15.5 | sh 3 | 26.8 min
+[5500/7000] loss 0.0379 | prims 7415 | hits/px 0.0 | sh 3 | 28.1 min
+[5600/7000] loss 0.0496 | prims 7415 | hits/px 42.7 | sh 3 | 29.4 min
+[5700/7000] loss 0.0593 | prims 7415 | hits/px 0.0 | sh 3 | 30.5 min
+[5800/7000] loss 0.0431 | prims 7415 | hits/px 72.8 | sh 3 | 31.8 min
+[5900/7000] loss 0.0427 | prims 7415 | hits/px 350.9 | sh 3 | 33.1 min
+[6000/7000] loss 0.0453 | prims 7415 | hits/px 58.5 | sh 3 | 34.4 min
+[6100/7000] loss 0.0415 | prims 7415 | hits/px 5.4 | sh 3 | 35.7 min
+[6200/7000] loss 0.0571 | prims 7415 | hits/px 189.2 | sh 3 | 36.2 min
+[6300/7000] loss 0.0527 | prims 7415 | hits/px 209.7 | sh 3 | 36.6 min
+[6400/7000] loss 0.0457 | prims 7415 | hits/px 0.0 | sh 3 | 36.9 min
+[6500/7000] loss 0.0567 | prims 7415 | hits/px 72.1 | sh 3 | 37.2 min
+[6600/7000] loss 0.0411 | prims 7415 | hits/px 126.1 | sh 3 | 37.5 min
+[6700/7000] loss 0.0532 | prims 7415 | hits/px 223.1 | sh 3 | 37.9 min
+[6800/7000] loss 0.0504 | prims 7415 | hits/px 0.6 | sh 3 | 38.3 min
+[6900/7000] loss 0.0278 | prims 7415 | hits/px 2.6 | sh 3 | 38.7 min
+[7000/7000] loss 0.0271 | prims 7415 | hits/px 360.1 | sh 3 | 38.9 min
+culling check: max |culled - brute force| = 5.96e-07
+{
+  "PSNR": 23.126070585250854,
+  "SSIM": 0.8747855481505394,
+  "LPIPS": 0.1377124198898673,
+  "test_views": 200,
+  "render_ms_median": 1666.571700014174,
+  "render_fps": 0.60003418994304,
+  "candidates_per_pixel": 220.528304,
+  "hits_per_pixel": 48.07107559375,
+  "truncated_hit_fraction": 0.6800006338790973,
+  "method": "Factorized v2 (exact)",
+  "scene": "chair",
+  "primitives": 7415,
+  "trainable_parameters": 5064445,
+  "params_per_primitive": 683.0,
+  "model_MiB": 19.319324493408203,
+  "train_minutes": 38.93584137167006,
+  "peak_train_MiB": 2608.5244140625,
+  "iterations": 7000,
+  "width": 400,
+  "height": 400,
+  "culling_check_max_abs_diff": 5.960464477539062e-07,
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU"
+}

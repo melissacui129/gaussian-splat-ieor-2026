@@ -1,0 +1,70 @@
+args: {"source": "data/nerf_synthetic/lego", "model_path": "output/toy_exact", "white_background": true, "resolution": 4.0, "iterations": 3000, "init_prims": 1000, "max_prims": 4000, "attention": "exact", "d_qk": 16, "hidden": 16, "z_bins": 32, "rf_features": 32, "sh_degree": 3, "samples": 8, "max_hits": 64, "patch_tiles": 4, "lambda_dssim": 0.2, "densify_from": 300, "densify_until": 0.6, "densify_interval": 150, "densify_frac": 0.05, "opacity_reset_interval": 0, "attn_lr": 0.002, "test_every": 10, "seed": 0}
+train views 100, test views 20, 200x200, extent 5.202
+init: 1000 points from space carving
+[1/3000] loss 0.0754 | prims 1000 | hits/px 32.1 | sh 0 | 0.0 min
+[100/3000] loss 0.1720 | prims 1000 | hits/px 44.1 | sh 0 | 0.3 min
+[200/3000] loss 0.1382 | prims 1000 | hits/px 33.7 | sh 0 | 0.6 min
+[300] densify/prune: 1000 -> 1050 primitives
+[300/3000] loss 0.1629 | prims 1050 | hits/px 150.3 | sh 0 | 0.9 min
+[400/3000] loss 0.1444 | prims 1050 | hits/px 125.8 | sh 0 | 1.2 min
+[450] densify/prune: 1050 -> 1102 primitives
+[500/3000] loss 0.1146 | prims 1102 | hits/px 16.4 | sh 0 | 1.5 min
+[600] densify/prune: 1102 -> 1157 primitives
+[600/3000] loss 0.1323 | prims 1157 | hits/px 66.7 | sh 0 | 1.8 min
+[700/3000] loss 0.1179 | prims 1157 | hits/px 16.5 | sh 0 | 2.1 min
+[750] densify/prune: 1157 -> 1214 primitives
+[800/3000] loss 0.1246 | prims 1214 | hits/px 15.4 | sh 0 | 2.4 min
+[900] densify/prune: 1214 -> 1274 primitives
+[900/3000] loss 0.0980 | prims 1274 | hits/px 0.7 | sh 0 | 2.8 min
+[1000/3000] loss 0.0899 | prims 1274 | hits/px 97.4 | sh 1 | 3.0 min
+[1050] densify/prune: 1274 -> 1337 primitives
+[1100/3000] loss 0.0981 | prims 1337 | hits/px 29.6 | sh 1 | 3.3 min
+[1200] densify/prune: 1337 -> 1403 primitives
+[1200/3000] loss 0.0916 | prims 1403 | hits/px 64.3 | sh 1 | 3.6 min
+[1300/3000] loss 0.0887 | prims 1403 | hits/px 45.3 | sh 1 | 3.9 min
+[1350] densify/prune: 1403 -> 1473 primitives
+[1400/3000] loss 0.1064 | prims 1473 | hits/px 208.2 | sh 1 | 4.1 min
+[1500] densify/prune: 1473 -> 1546 primitives
+[1500/3000] loss 0.1020 | prims 1546 | hits/px 32.2 | sh 1 | 4.4 min
+[1600/3000] loss 0.0923 | prims 1546 | hits/px 23.6 | sh 1 | 4.7 min
+[1650] densify/prune: 1546 -> 1623 primitives
+[1700/3000] loss 0.0844 | prims 1623 | hits/px 6.3 | sh 1 | 5.0 min
+[1800] densify/prune: 1623 -> 1704 primitives
+[1800/3000] loss 0.0974 | prims 1704 | hits/px 76.2 | sh 1 | 5.3 min
+[1900/3000] loss 0.0831 | prims 1704 | hits/px 178.1 | sh 1 | 5.5 min
+[2000/3000] loss 0.0996 | prims 1704 | hits/px 10.6 | sh 2 | 5.8 min
+[2100/3000] loss 0.0950 | prims 1704 | hits/px 82.2 | sh 2 | 6.1 min
+[2200/3000] loss 0.0971 | prims 1704 | hits/px 53.4 | sh 2 | 6.4 min
+[2300/3000] loss 0.0737 | prims 1704 | hits/px 40.4 | sh 2 | 6.7 min
+[2400/3000] loss 0.0761 | prims 1704 | hits/px 18.7 | sh 2 | 6.9 min
+[2500/3000] loss 0.1006 | prims 1704 | hits/px 24.8 | sh 2 | 7.4 min
+[2600/3000] loss 0.0725 | prims 1704 | hits/px 39.9 | sh 2 | 7.7 min
+[2700/3000] loss 0.0932 | prims 1704 | hits/px 36.4 | sh 2 | 8.0 min
+[2800/3000] loss 0.0859 | prims 1704 | hits/px 58.6 | sh 2 | 8.3 min
+[2900/3000] loss 0.0895 | prims 1704 | hits/px 26.9 | sh 2 | 8.6 min
+[3000/3000] loss 0.0581 | prims 1704 | hits/px 3.4 | sh 3 | 8.9 min
+culling check: max |culled - brute force| = 5.36e-07
+{
+  "PSNR": 21.72323932647705,
+  "SSIM": 0.8259617030620575,
+  "LPIPS": 0.20101934000849725,
+  "test_views": 20,
+  "render_ms_median": 473.05750008672476,
+  "render_fps": 2.1139079283526248,
+  "candidates_per_pixel": 166.55,
+  "hits_per_pixel": 33.84928625,
+  "truncated_hit_fraction": 0.4251493633783785,
+  "method": "Factorized v2 (exact)",
+  "scene": "lego",
+  "primitives": 1704,
+  "trainable_parameters": 1163832,
+  "params_per_primitive": 683.0,
+  "model_MiB": 4.439666748046875,
+  "train_minutes": 8.850790594999369,
+  "peak_train_MiB": 2262.3720703125,
+  "iterations": 3000,
+  "width": 200,
+  "height": 200,
+  "culling_check_max_abs_diff": 5.364418029785156e-07,
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU"
+}

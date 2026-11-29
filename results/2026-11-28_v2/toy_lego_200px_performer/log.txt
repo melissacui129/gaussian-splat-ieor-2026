@@ -1,0 +1,70 @@
+args: {"source": "data/nerf_synthetic/lego", "model_path": "output/toy_performer", "white_background": true, "resolution": 4.0, "iterations": 3000, "init_prims": 1000, "max_prims": 4000, "attention": "performer", "d_qk": 16, "hidden": 16, "z_bins": 32, "rf_features": 32, "sh_degree": 3, "samples": 8, "max_hits": 64, "patch_tiles": 4, "lambda_dssim": 0.2, "densify_from": 300, "densify_until": 0.6, "densify_interval": 150, "densify_frac": 0.05, "opacity_reset_interval": 0, "attn_lr": 0.002, "test_every": 10, "seed": 0}
+train views 100, test views 20, 200x200, extent 5.202
+init: 1000 points from space carving
+[1/3000] loss 0.0761 | prims 1000 | hits/px 32.1 | sh 0 | 0.0 min
+[100/3000] loss 0.1693 | prims 1000 | hits/px 45.0 | sh 0 | 0.7 min
+[200/3000] loss 0.1346 | prims 1000 | hits/px 35.0 | sh 0 | 1.3 min
+[300] densify/prune: 1000 -> 1050 primitives
+[300/3000] loss 0.1597 | prims 1050 | hits/px 153.9 | sh 0 | 2.0 min
+[400/3000] loss 0.1430 | prims 1050 | hits/px 133.5 | sh 0 | 2.7 min
+[450] densify/prune: 1050 -> 1102 primitives
+[500/3000] loss 0.1121 | prims 1102 | hits/px 19.6 | sh 0 | 3.4 min
+[600] densify/prune: 1102 -> 1157 primitives
+[600/3000] loss 0.1321 | prims 1157 | hits/px 70.7 | sh 0 | 4.0 min
+[700/3000] loss 0.1182 | prims 1157 | hits/px 18.5 | sh 0 | 4.5 min
+[750] densify/prune: 1157 -> 1214 primitives
+[800/3000] loss 0.1256 | prims 1214 | hits/px 16.6 | sh 0 | 5.1 min
+[900] densify/prune: 1214 -> 1274 primitives
+[900/3000] loss 0.0983 | prims 1274 | hits/px 0.9 | sh 0 | 5.8 min
+[1000/3000] loss 0.0908 | prims 1274 | hits/px 103.2 | sh 1 | 6.2 min
+[1050] densify/prune: 1274 -> 1337 primitives
+[1100/3000] loss 0.0992 | prims 1337 | hits/px 35.5 | sh 1 | 6.7 min
+[1200] densify/prune: 1337 -> 1403 primitives
+[1200/3000] loss 0.0925 | prims 1403 | hits/px 75.1 | sh 1 | 7.2 min
+[1300/3000] loss 0.0892 | prims 1403 | hits/px 55.4 | sh 1 | 7.8 min
+[1350] densify/prune: 1403 -> 1473 primitives
+[1400/3000] loss 0.1083 | prims 1473 | hits/px 224.8 | sh 1 | 8.4 min
+[1500] densify/prune: 1473 -> 1546 primitives
+[1500/3000] loss 0.1049 | prims 1546 | hits/px 38.0 | sh 1 | 9.1 min
+[1600/3000] loss 0.0922 | prims 1546 | hits/px 30.0 | sh 1 | 9.7 min
+[1650] densify/prune: 1546 -> 1622 primitives
+[1700/3000] loss 0.0857 | prims 1622 | hits/px 6.9 | sh 1 | 10.3 min
+[1800] densify/prune: 1622 -> 1703 primitives
+[1800/3000] loss 0.0981 | prims 1703 | hits/px 92.4 | sh 1 | 11.2 min
+[1900/3000] loss 0.0833 | prims 1703 | hits/px 196.2 | sh 1 | 13.0 min
+[2000/3000] loss 0.0987 | prims 1703 | hits/px 12.4 | sh 2 | 14.6 min
+[2100/3000] loss 0.0960 | prims 1703 | hits/px 89.3 | sh 2 | 16.2 min
+[2200/3000] loss 0.0963 | prims 1703 | hits/px 61.8 | sh 2 | 18.0 min
+[2300/3000] loss 0.0721 | prims 1703 | hits/px 48.0 | sh 2 | 18.6 min
+[2400/3000] loss 0.0753 | prims 1703 | hits/px 24.0 | sh 2 | 19.3 min
+[2500/3000] loss 0.0973 | prims 1703 | hits/px 29.5 | sh 2 | 20.1 min
+[2600/3000] loss 0.0711 | prims 1703 | hits/px 47.5 | sh 2 | 20.6 min
+[2700/3000] loss 0.0919 | prims 1703 | hits/px 39.7 | sh 2 | 21.3 min
+[2800/3000] loss 0.0854 | prims 1703 | hits/px 67.0 | sh 2 | 22.0 min
+[2900/3000] loss 0.0877 | prims 1703 | hits/px 35.8 | sh 2 | 22.6 min
+[3000/3000] loss 0.0569 | prims 1703 | hits/px 5.3 | sh 3 | 23.1 min
+culling check: max |culled - brute force| = 7.75e-07
+{
+  "PSNR": 21.731895637512206,
+  "SSIM": 0.830590894818306,
+  "LPIPS": 0.19016432091593743,
+  "test_views": 20,
+  "render_ms_median": 625.9050001390278,
+  "render_fps": 1.5976865495208972,
+  "candidates_per_pixel": 189.65248,
+  "hits_per_pixel": 40.41023875,
+  "truncated_hit_fraction": 0.46673545698860786,
+  "method": "Factorized v2 (performer)",
+  "scene": "lego",
+  "primitives": 1703,
+  "trainable_parameters": 1163149,
+  "params_per_primitive": 683.0,
+  "model_MiB": 4.437061309814453,
+  "train_minutes": 23.066545785001168,
+  "peak_train_MiB": 4633.57275390625,
+  "iterations": 3000,
+  "width": 200,
+  "height": 200,
+  "culling_check_max_abs_diff": 7.748603820800781e-07,
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU"
+}
