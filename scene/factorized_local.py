@@ -1,0 +1,316 @@
+"""
+Local-frame factorized primitives (v2).
+
+Each primitive i has its own 3D frame: centre mu_i, rotation R_i (quaternion) and
+log-scales s_i = (s_u, s_v, s_w). A world point x has local coordinates
+    (u, v, w) = R_i^T (x - mu_i)
+and the primitive's density is the proposal's factorization, written in that frame:
+    sigma_i(x) = rho_i * p2D_i(u, v) * pz_i(w | u, v)
+    p2D_i(u, v)   = exp(-0.5 * ((u / su)^2 + (v / sv)^2))           (anisotropic 2D Gaussian)
+    pz_i(w | u,v) ∝ exp(q_i(u, v)^T k_i(w))                          (continuous attention)
+q_i : R^2 -> R^dQK and k_i : R -> R^dQK are tiny per-primitive MLPs (distinct weights per
+primitive, as the proposal requires). pz is normalised over a fixed grid of K depths that
+spans the primitive's own depth extent |w| <= 3 * sw, so it is view-independent and the
+primitive has a bounded support box |u|<=3su, |v|<=3sv, |w|<=3sw (needed for culling).
+
+rho_i = -log(1 - o_i): a ray hitting the primitive's centre perpendicularly accumulates
+optical depth rho_i, i.e. opacity o_i (same meaning as 3DGS opacity).
+
+Prior: the logits get a fixed extra term -0.5 * (w_hat / (1/3))^2. This equals the
+proposal's form exp(q^T k) with one extra coordinate (q_extra = 1, k_extra(w) = prior(w)),
+and makes every primitive start out as an ordinary 3D Gaussian; the attention learns how
+to bend / layer it.
+
+Colour: spherical harmonics (degree up to 3), evaluated per primitive at the viewing
+direction, exactly as in 3DGS.
+"""
+import math
+import torch
+import torch.nn as nn
+from utils.sh_utils import RGB2SH
+
+PER_PRIM = ["xyz", "rotation", "scaling", "opacity", "f_dc", "f_rest",
+            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]
+
+
+def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
+    """(N,4) quaternion (w,x,y,z) -> (N,3,3); columns are the local axes in world space."""
+    q = q / q.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    r, x, y, z = q.unbind(-1)
+    return torch.stack([
+        1 - 2 * (y * y + z * z), 2 * (x * y - r * z), 2 * (x * z + r * y),
+        2 * (x * y + r * z), 1 - 2 * (x * x + z * z), 2 * (y * z - r * x),
+        2 * (x * z - r * y), 2 * (y * z + r * x), 1 - 2 * (x * x + y * y),
+    ], dim=-1).reshape(-1, 3, 3)
+
+
+class LocalFactorizedModel(nn.Module):
+    def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
+                 attention="exact", num_features=32, device="cuda"):
+        super().__init__()
+        assert attention in ("exact", "performer")
+        self.max_sh_degree = sh_degree
+        self.active_sh_degree = 0
+        self.d_qk, self.hidden, self.K = d_qk, hidden, num_z_bins
+        self.attention = attention
+        self.device = device
+        self.p = {}                       # name -> nn.Parameter, all with leading dim N
+        self.optimizer = None
+        # depth grid in normalised units w_hat = w / (3 sw) in [-1, 1]
+        self.register_buffer("w_grid", torch.linspace(-1, 1, num_z_bins, device=device))
+        self.register_buffer("prior", -0.5 * (self.w_grid * 3.0) ** 2)
+        if attention == "performer":
+            self.register_buffer("omega", self._orthogonal_features(num_features, d_qk).to(device))
+        self._reset_stats(0)
+
+    # ------------------------------------------------------------------ setup
+    @staticmethod
+    def _orthogonal_features(r, d):
+        blocks = []
+        for _ in range(math.ceil(r / d)):
+            q, _ = torch.linalg.qr(torch.randn(d, d))
+            blocks.append(q * torch.randn(d, d).norm(dim=1, keepdim=True))
+        return torch.cat(blocks, 0)[:r]
+
+    @property
+    def N(self):
+        return self.p["xyz"].shape[0]
+
+    def init_from_points(self, xyz: torch.Tensor, rgb: torch.Tensor, init_opacity=0.1):
+        """xyz (N,3), rgb (N,3) in [0,1]. Scales from mean distance to 3 nearest neighbours."""
+        dev, N, H, D = self.device, xyz.shape[0], self.hidden, self.d_qk
+        xyz = xyz.to(dev).float()
+        d2 = []
+        for chunk in torch.split(xyz, 4096):                 # chunked kNN (no simple-knn on Windows)
+            dist = torch.cdist(chunk, xyz)
+            d2.append(dist.topk(4, largest=False).values[:, 1:].pow(2).mean(-1))
+        dist = torch.cat(d2).clamp_min(1e-7).sqrt()
+        n_sh = (self.max_sh_degree + 1) ** 2 - 1
+        init = {
+            "xyz": xyz,
+            "rotation": torch.tensor([1.0, 0, 0, 0], device=dev).repeat(N, 1),
+            "scaling": torch.log(dist)[:, None].repeat(1, 3),
+            "opacity": torch.logit(torch.full((N, 1), init_opacity, device=dev)),
+            "f_dc": RGB2SH(rgb.to(dev).float())[:, None, :],
+            "f_rest": torch.zeros(N, n_sh, 3, device=dev),
+            # q: R^2 -> R^D ; k: R -> R^D. Last layers start tiny so pz starts as the Gaussian prior.
+            "qw1": torch.randn(N, 2, H, device=dev),
+            "qb1": torch.zeros(N, H, device=dev),
+            "qw2": torch.randn(N, H, D, device=dev) * 0.01,
+            "qb2": torch.zeros(N, D, device=dev),
+            "kw1": torch.randn(N, 1, H, device=dev) * 2.0,
+            "kb1": torch.randn(N, H, device=dev) * 0.5,
+            "kw2": torch.randn(N, H, D, device=dev) / math.sqrt(H),
+            "kb2": torch.zeros(N, D, device=dev),
+        }
+        self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
+        self._reset_stats(N)
+
+    # ------------------------------------------------------------ properties
+    def scales(self):
+        return torch.exp(self.p["scaling"])
+
+    def opacities(self):
+        return torch.sigmoid(self.p["opacity"])
+
+    def rotmats(self):
+        return quat_to_rotmat(self.p["rotation"])
+
+    def num_params(self):
+        return sum(v.numel() for v in self.p.values())
+
+    def oneup_sh(self):
+        self.active_sh_degree = min(self.active_sh_degree + 1, self.max_sh_degree)
+
+    # ------------------------------------------------------------ attention
+    def k_grid(self):
+        """k_i evaluated on the K-point depth grid for every primitive: (N, K, D)."""
+        w = self.w_grid.view(1, self.K, 1)                                   # (1,K,1)
+        h = torch.tanh(w * self.p["kw1"] + self.p["kb1"][:, None, :])        # (N,K,H)
+        return torch.bmm(h, self.p["kw2"]) + self.p["kb2"][:, None, :]      # (N,K,D)
+
+    def _q(self, idx, uv_hat):
+        """uv_hat (P,S,2) local normalised coords for pairs whose primitive is idx (P,)."""
+        h = torch.tanh(torch.bmm(uv_hat, self.p["qw1"][idx]) + self.p["qb1"][idx][:, None, :])
+        return torch.bmm(h, self.p["qw2"][idx]) + self.p["qb2"][idx][:, None, :]   # (P,S,D)
+
+    def _interp(self, w_hat):
+        """Linear-interpolation indices/weights of w_hat (P,S) on the depth grid."""
+        f = ((w_hat.clamp(-1, 1) + 1) * 0.5 * (self.K - 1))
+        j0 = f.floor().clamp(0, self.K - 2).long()
+        return j0, (f - j0.float())
+
+    def _phi(self, v, stab_dims):
+        """Positive random features (FAVOR+). Constant factors cancel in the ratio, so we
+        subtract a max over `stab_dims` for numerical stability."""
+        proj = v @ self.omega.T - 0.5 * (v * v).sum(-1, keepdim=True)
+        return torch.exp(proj - proj.amax(dim=stab_dims, keepdim=True).detach())
+
+    def depth_pmf(self, idx, uv_hat, w_hat, kg):
+        """
+        Returns pz as a probability mass per grid cell, linearly interpolated at w_hat:
+        shape (P,S). Divide by the cell width to get a density.
+        exact:     softmax_j(q.k_j + prior_j) interpolated at w_hat
+        performer: phi(q).phi~(k)(w_hat) / phi(q).sum_j phi~(k_j),  phi~(k_j)=phi(k_j)e^{prior_j}
+                   -> the normaliser sum_j phi~(k_j) is precomputed once per primitive,
+                      so each point costs O(r) instead of O(K * dQK).
+        """
+        q = self._q(idx, uv_hat)                                             # (P,S,D)
+        j0, a = self._interp(w_hat)
+        if self.attention == "exact":
+            logits = torch.einsum("psd,pkd->psk", q, kg[idx]) + self.prior
+            pmf = torch.softmax(logits, dim=-1)                              # (P,S,K)
+            p0 = pmf.gather(-1, j0[..., None]).squeeze(-1)
+            p1 = pmf.gather(-1, (j0 + 1)[..., None]).squeeze(-1)
+            return p0 * (1 - a) + p1 * a
+        phik = self._phi(kg, stab_dims=(1, 2)) * torch.exp(self.prior)[None, :, None]  # (N,K,r)
+        phiq = self._phi(q, stab_dims=(-1,))                                 # (P,S,r)
+        denom = (phiq * phik.sum(1)[idx][:, None, :]).sum(-1)                # (P,S)
+        pk = phik[idx]                                                       # (P,K,r)
+        k0 = pk.gather(1, j0[..., None].expand(-1, -1, pk.shape[-1]))
+        k1 = pk.gather(1, (j0 + 1)[..., None].expand(-1, -1, pk.shape[-1]))
+        num = (phiq * (k0 * (1 - a)[..., None] + k1 * a[..., None])).sum(-1)
+        return num / denom.clamp_min(1e-20)
+
+    def density(self, idx, x_world, kg, R=None, s=None):
+        """sigma for points x_world (P,S,3) belonging to primitives idx (P,)."""
+        R = self.rotmats()[idx] if R is None else R[idx]                     # (P,3,3)
+        s = self.scales()[idx] if s is None else s[idx]                      # (P,3)
+        local = torch.bmm(x_world - self.p["xyz"][idx][:, None, :], R)       # (P,S,3) = R^T(x-mu)
+        hat = local / (3.0 * s[:, None, :])                                  # in [-1,1]^3 inside box
+        p2d = torch.exp(-4.5 * (hat[..., 0] ** 2 + hat[..., 1] ** 2))
+        pmf = self.depth_pmf(idx, hat[..., :2], hat[..., 2], kg)
+        cell = (2.0 / (self.K - 1)) * 3.0 * s[:, 2:3]                        # grid cell width in w
+        rho = -torch.log1p(-self.opacities()[idx].clamp(max=0.999))          # (P,1)
+        inside = (hat.abs() <= 1).all(-1)
+        return rho * p2d * (pmf / cell) * inside
+
+    # --------------------------------------------- densification bookkeeping
+    def _reset_stats(self, n):
+        self.grad_accum = torch.zeros(n, device=self.device)
+        self.hit_count = torch.zeros(n, device=self.device)
+
+    @torch.no_grad()
+    def add_densification_stats(self, hit_idx):
+        if self.p["xyz"].grad is None:
+            return
+        g = self.p["xyz"].grad.norm(dim=-1)
+        seen = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        seen[hit_idx] = True
+        self.grad_accum[seen] += g[seen]
+        self.hit_count[seen] += 1
+
+    # ----------------------------------------------------------- optimizer
+    def setup_optimizer(self, lrs: dict):
+        groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in PER_PRIM]
+        self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
+
+    def _replace_params(self, new: dict, keep_mask=None):
+        """Swap per-primitive tensors, carrying Adam moments over (zeros for new rows)."""
+        for group in self.optimizer.param_groups:
+            name = group["name"]
+            old = group["params"][0]
+            state = self.optimizer.state.pop(old, None)
+            param = nn.Parameter(new[name].contiguous().requires_grad_(True))
+            if state is not None:
+                for key in ("exp_avg", "exp_avg_sq"):
+                    v = state[key]
+                    if keep_mask is not None:
+                        v = v[keep_mask]
+                    extra = param.shape[0] - v.shape[0]
+                    if extra > 0:
+                        v = torch.cat([v, torch.zeros((extra,) + v.shape[1:], device=v.device)], 0)
+                    state[key] = v
+                self.optimizer.state[param] = state
+            group["params"][0] = param
+            self.p[name] = param
+
+    @torch.no_grad()
+    def densify_and_prune(self, frac, max_prims, scene_extent, percent_dense=0.01,
+                          min_opacity=0.005, max_world_scale=None):
+        """
+        3DGS-style adaptive density control, adapted to a primitive budget:
+        - candidates: primitives in the top `frac` by average positional gradient
+        - clone small candidates, split large ones (2 children, scales / 1.6)
+        - never exceed `max_prims` (the project's point: few primitives)
+        - prune low-opacity (and optionally oversized) primitives
+        Children copy the parent's attention networks.
+        """
+        avg = self.grad_accum / self.hit_count.clamp_min(1)
+        avg[self.hit_count == 0] = 0
+        n_cand = int(frac * self.N)
+        room = max_prims - self.N
+        if n_cand > 0 and room > 0 and (avg > 0).any():
+            n_cand = min(n_cand, room)
+            cand = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+            cand[avg.topk(n_cand).indices] = True
+            cand &= avg > 0
+            big = self.scales().max(-1).values > percent_dense * scene_extent
+            clone, split = cand & ~big, cand & big
+            new = {}
+            # clones: exact copies
+            for n in PER_PRIM:
+                new[n] = [self.p[n].detach(), self.p[n].detach()[clone]]
+            # splits: two children sampled inside the parent, parent removed below
+            if split.any():
+                si = split.nonzero().squeeze(-1)
+                s = self.scales()[si]
+                R = self.rotmats()[si]
+                for _ in range(2):
+                    off = torch.bmm(R, (torch.randn_like(s) * s)[..., None]).squeeze(-1)
+                    for n in PER_PRIM:
+                        v = self.p[n].detach()[si]
+                        if n == "xyz":
+                            v = v + off
+                        elif n == "scaling":
+                            v = v - math.log(1.6)
+                        new[n].append(v)
+            cat = {n: torch.cat(v, 0) for n, v in new.items()}
+            n_before = self.N
+            keep = torch.cat([~split, torch.ones(cat["xyz"].shape[0] - n_before, dtype=torch.bool,
+                                                 device=self.device)])
+            self._replace_params(cat)
+            self._prune(keep)
+        # pruning
+        keep = (self.opacities().squeeze(-1) > min_opacity)
+        if max_world_scale is not None:
+            keep &= self.scales().max(-1).values < max_world_scale
+        if keep.sum() < self.N and keep.any():
+            self._prune(keep)
+        self._reset_stats(self.N)
+
+    @torch.no_grad()
+    def _prune(self, keep):
+        self._replace_params({n: self.p[n].detach()[keep] for n in PER_PRIM}, keep_mask=keep)
+
+    @torch.no_grad()
+    def reset_opacity(self, value=0.01):
+        o = torch.minimum(self.opacities(), torch.full_like(self.opacities(), value))
+        for group in self.optimizer.param_groups:
+            if group["name"] == "opacity":
+                old = group["params"][0]
+                state = self.optimizer.state.pop(old, None)
+                param = nn.Parameter(torch.logit(o).requires_grad_(True))
+                if state is not None:
+                    state["exp_avg"].zero_(); state["exp_avg_sq"].zero_()
+                    self.optimizer.state[param] = state
+                group["params"][0] = param
+                self.p["opacity"] = param
+
+    # ---------------------------------------------------------------- io
+    def state(self):
+        return {"p": {k: v.detach().cpu() for k, v in self.p.items()},
+                "active_sh_degree": self.active_sh_degree,
+                "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
+                               num_z_bins=self.K, attention=self.attention),
+                "omega": getattr(self, "omega", None)}
+
+    @classmethod
+    def from_state(cls, st, device="cuda"):
+        m = cls(device=device, **st["config"])
+        m.p = {k: nn.Parameter(v.to(device)) for k, v in st["p"].items()}
+        m.active_sh_degree = st["active_sh_degree"]
+        if st.get("omega") is not None:
+            m.omega = st["omega"].to(device)
+        m._reset_stats(m.N)
+        return m
