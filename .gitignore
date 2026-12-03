@@ -15,4 +15,4 @@ env/
 # data
 data/
 *.zip
-*.tar.gz
+*.tar.gzhpc/logs/
