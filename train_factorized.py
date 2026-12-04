@@ -328,7 +328,7 @@ def main():
             img = out.permute(1, 2, 0)
             gt = v["img"].float() / 255.0
             with torch.no_grad():
-                st = {"hit_prims": torch.unique(prep[1]), "radii": _tile_rects(model, c)[5],
+                st = {"hit_prims": torch.unique(prep[1]), "radii": prep[0]["radii"],
                       "hits": int(prep[2][-1]) * TILE * TILE, "rays": c.W * c.H}
         else:
             ntx, nty = math.ceil(c.W / TILE), math.ceil(c.H / TILE)

@@ -107,3 +107,70 @@ rounding noise (~1e-9 vs ~1e-3 for the others).
 - The number of samples `S` is a compile-time constant (default 8).
 - Load balance: a primitive hit by many rays makes one long-running program. If profiling shows this
   matters, long segments can be split across programs with atomic accumulation of the gradients.
+
+## 7. Stage 2: the full tile renderer (`gaussian_renderer/factorized_tiles.py`)
+Sections 1–6 describe the stage-1 kernel (optical depth of given (ray, primitive) pairs). Stage 2 renders
+whole images the way the 3DGS rasterizer does, and is what `train_factorized.py --renderer tiles` uses:
+- `prepare()` (PyTorch): per-primitive tensors and view-dependent colour (SH); every primitive's exact
+  screen box (8 projected corners of its local box) is assigned to the 16×16 tiles it overlaps; each
+  tile's list is sorted by the view depth of the primitive centres (3DGS ordering).
+- Forward (Triton): one program per quarter tile (64 pixels). For each primitive in the tile's list,
+  front to back: ray-box slab test, S = 8 samples inside the box, $\tau = \Delta t\sum_s \sigma(x_s)$
+  (eqs. F1–F8), $\alpha = \min(0.99, 1 - e^{-\tau})$, $\alpha < 1/255$ skipped, and a pixel stops once its
+  transmittance would fall below $10^{-4}$ (3DGS blending rules).
+- Backward: see section 8.
+- Specification: `render_tiles_torch()` implements the same rules in plain PyTorch (autograd);
+  `tests/test_tiles.py` checks image and every parameter gradient against it (random scenes: ≤ 1e-5;
+  trained Lego: ≤ 6e-4, from primitives whose alpha is within rounding of the 1/255 threshold).
+
+## 8. Speed-up of 2026-12-04 (compacted backward, folded logits)
+**Profile before** (RTX 4070 Laptop, Lego 400×400, full-image training step on the trained models):
+
+| model | step | prepare | forward | backward | other |
+|---|---|---|---|---|---|
+| 8K primitives | 631 ms | 10 | 43 | **567 (90%)** | 11 |
+| 32K primitives | 1,466 ms | 16 | 99 | **1,335 (91%)** | 16 |
+
+Two causes, measured:
+1. **Atomics.** The old backward (one program per 64 pixels, back to front) added ~850 gradient scalars
+   per (pixel block, primitive) to global memory with atomics: ~700M per step at 32K. Removing only the
+   network-weight atomics halved the backward (1,338 → 631 ms).
+2. **Wasted work.** Only **2.6% (32K) / 5.8% (8K)** of (pixel, tile entry) pairs are composited (ray hits
+   the box 17% / 24%, $\alpha \ge 1/255$ 7% / 11%, before the early stop 2.6% / 5.8%), but the old
+   kernel ran the per-sample network gradients for all 64 pixels of a block whenever one of them hit.
+
+**New backward** (same per-pair arithmetic; only the order of float additions changes):
+1. The forward stores the alpha of every composited pair (0 elsewhere): entries × 256 floats
+   (≈ 220 MB at 32K / 400 px), only when gradients are needed.
+2. `_tile_dtau_kernel`, per tile back to front, no network: 3DGS's recursion gives $\partial L/\partial\alpha$,
+   the colour gradients, and $\partial L/\partial\tau = \partial L/\partial\alpha\,(1-\alpha)$ (0 at the clamp),
+   written in place. ~2 ms.
+3. `_compact_pairs` (PyTorch): pairs with $\partial L/\partial\tau \ne 0$, sorted by primitive, cut into
+   chunks of ≤ 512 pairs. ~7 ms.
+4. `_prim_grad_kernel`: one program per chunk, 32 pairs at a time, per-sample gradients (B1–B7) summed in
+   registers, added to global memory once per chunk (≈ 850 atomics per chunk instead of per pixel block).
+
+**Folded logits** (forward and backward): $\mathbf q\cdot\mathbf k_j = \mathbf h^\top(W_2\mathbf k_j) +
+\mathbf b_2\cdot\mathbf k_j$, so `prepare()` computes $A = W_2 K_G^\top$ ($H\times K$) and
+$\mathbf c = K_G\mathbf b_2 + \text{prior}$ once per primitive per step, and the kernels evaluate
+$\text{logits} = \mathbf h A + \mathbf c$: one $16\times32$ product per sample instead of $16\times16$ plus
+$16\times32$. Autograd maps $\partial L/\partial A, \partial L/\partial\mathbf c$ back to $W_2, \mathbf b_2$ and the k-network.
+
+**After:**
+
+| model | step | prepare | forward | backward | other | speed-up |
+|---|---|---|---|---|---|---|
+| 8K primitives | **108 ms** | 11 | 37 | 48 | 12 | 5.8× |
+| 32K primitives | **217 ms** | 20 | 85 | 94 | 18 | 6.8× |
+
+Tests (`tests/test_tiles.py`) pass at the same accuracy as before. Optional TF32 (tensor cores,
+`--kernel_precision tf32`): a further 23% (400 px) to 29% (800 px) per step; not the default because it
+changes the numerics (~1e-3 relative in the logits).
+
+Tried and dropped: smaller pixel blocks in the forward (16/32 instead of 64: no gain, since parameter
+loads grow as compute shrinks); an exact early-out that bounds $\tau$ without the network
+($p \le 1$): skips only 12–13% of box hits.
+
+Remaining cost is the per-sample network itself (forward ≈ 40%, backward ≈ 45%, at ~4% of the GPU's
+fp32 peak because the matrices are tiny). Further gains would come from the model (fewer samples,
+smaller H/K) or a hand-written CUDA kernel with warp-level reductions; neither changes results.

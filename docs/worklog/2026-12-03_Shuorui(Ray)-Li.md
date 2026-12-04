@@ -194,3 +194,28 @@ Possible reasons, to test next (cheapest first):
 
 Timing is noisy on the laptop (3DGS trained at 15–80 it/s; 9.6 min here vs 2.4 min on Melissa's T4), but
 the orders of magnitude are not in doubt.
+
+## 9. Dec 4: training made ~6-7× faster (kernel redesign, same math)
+Profiling showed the backward pass was 90% of every training step, for two measured reasons: ~700M
+atomic adds per step at 32K, and network gradients computed for whole 64-pixel blocks although only
+2.6–5.8% of (pixel, primitive) pairs are composited. New backward: the forward stores per-pair alpha, a
+cheap back-to-front pass gives dL/dtau per pair, only pairs with a gradient are kept (sorted by
+primitive), and one program per primitive computes their gradients. Plus an exact algebraic fold of the
+q-network's output layer into the k-grid (one 16×32 product per sample instead of two). Details:
+`docs/kernels.md` sections 7–8. Tests unchanged and passing.
+
+| Lego 400×400, training step (RTX 4070 Laptop) | before | after |
+|---|---|---|
+| 8K model | 631 ms | **108 ms** (5.8×) |
+| 32K model | 1,466 ms | **217 ms** (6.8×) |
+
+**Check, full Lego 8K run at Melissa's settings** (`results/2026-12-04_lego_melissa_settings/ours_tiles_8k_fastbwd/`):
+
+| | PSNR | SSIM | LPIPS | Train | Render |
+|---|---|---|---|---|---|
+| old kernels | 27.11 | 0.932 | 0.075 | 118.6 min | 63 ms |
+| **new kernels** | 27.79 | 0.933 | 0.072 | **18.7 min** | 54 ms |
+
+The math is the same, so the +0.68 dB is run-to-run variation (float atomics make every run slightly
+different, before and after this change), not an improvement. It also says that differences below ~0.7 dB
+between single runs should not be trusted: compare methods over several seeds.
