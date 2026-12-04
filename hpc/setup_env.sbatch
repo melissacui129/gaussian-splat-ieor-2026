@@ -60,7 +60,7 @@ snapshot_download("rishitdagli/nerf-gs-datasets", repo_type="dataset",
                   allow_patterns=pats, local_dir="data/nerf_synthetic")
 EOF
 for s in lego chair ficus; do
-  echo "$s: train $(ls data/nerf_synthetic/$s/train | wc -l), test $(ls data/nerf_synthetic/$s/test | grep -vc _)"
+  echo "$s: train $(ls data/nerf_synthetic/$s/train | wc -l), test $(ls data/nerf_synthetic/$s/test | grep -cE '^r_[0-9]+\.png$')"
 done
 $PY -m pip cache purge >/dev/null 2>&1 || true   # group storage is nearly full
 echo SETUP DONE
