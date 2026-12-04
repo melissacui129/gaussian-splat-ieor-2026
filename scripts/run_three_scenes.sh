@@ -10,11 +10,14 @@
 # from its checkpoint if interrupted: just run the script again.
 #   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] bash scripts/run_three_scenes.sh
 # BUDGETS applies to our runs; the 3DGS baselines always include 8K and 32K (a few minutes each).
+# VARIANTS selects our variants; SKIP_KERBL=1 skips the 3DGS part (on Insomnia 3DGS runs as separate jobs,
+# hpc/kerbl_paper.sbatch; this script's 3DGS part is for the Windows laptop). Insomnia: hpc/three_scenes.sbatch
 set -eo pipefail
 PY=${PY:-python}
 SCENES=${SCENES:-lego chair ficus}
 SEEDS=${SEEDS:-0}
 BUDGETS=${BUDGETS:-8000 32000}
+VARIANTS=${VARIANTS:-rand_color rand carve}
 export PY
 
 ours() {   # scene variant budget seed
@@ -32,10 +35,13 @@ ours() {   # scene variant budget seed
 }
 
 # 1. 3DGS baselines (fast)
-for s in $SCENES; do SCENE=$s bash scripts/run_kerbl_local.sh full 8k 32k > "output/kerbl_${s}_runs.log" 2>&1; done
+if [ -z "${SKIP_KERBL:-}" ]; then
+    for s in $SCENES; do SCENE=$s bash scripts/run_kerbl_local.sh full 8k 32k > "output/kerbl_${s}_runs.log" 2>&1; done
+fi
+mkdir -p output/three_scenes
 # 2. ours: equal start + colour head, 3. equal start, 4. the Dec 4 configuration
 for seed in $SEEDS; do
-    for variant in rand_color rand carve; do
+    for variant in $VARIANTS; do
         for s in $SCENES; do
             for budget in $BUDGETS; do ours "$s" "$variant" "$budget" "$seed"; done
         done

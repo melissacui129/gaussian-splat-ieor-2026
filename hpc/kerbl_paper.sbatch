@@ -32,3 +32,5 @@ python "$TRAIN" -s "$REPO/data/nerf_synthetic/$SCENE" -m "$OUT" --eval -w --iter
 echo "train_seconds $(( $(date +%s) - START ))" | tee "$OUT/train_time.txt"
 python render.py -m "$OUT" --iteration "$ITERS" --skip_train --quiet
 python metrics.py -m "$OUT"
+# Gaussians, parameters and render time, measured like our evaluate()
+python "$REPO/scripts/kerbl_stats.py" -m "$OUT" --iteration "$ITERS"
