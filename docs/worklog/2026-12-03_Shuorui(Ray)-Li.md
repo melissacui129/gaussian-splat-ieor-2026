@@ -104,3 +104,30 @@ primitives, hits per pixel 64 → 37, 36.9 min. v2 is clearly undertrained at 7K
 step sees ~1/39 of an image. This supports full-image training (stage 2 kernel).
 
 Paper-era Kerbl smoke test on Insomnia passed: Lego, 500 iterations, 400×400 → 22.7 dB (newer code: 4.2 dB).
+
+## 5. Dec 4 overnight: stage-2 kernel, full-image training at Melissa's settings
+- **Stage-2 fused tile renderer** (`gaussian_renderer/factorized_tiles.py`, Triton forward + backward,
+  structured like the 3DGS rasterizer with its blending rules). Tests (`tests/test_tiles.py`) match the
+  PyTorch reference to ~1e-5 (test scenes) / ~1e-4 (trained Lego). Laptop speed: full-image training
+  step 400×400 8.0 s → 0.81 s; 800×800 OOM → 2.3 s; render 800×800 2.2 s → 0.17 s.
+- **Min-scale floor** added: training had collapsed ~18% of primitives into sheets thinner than float32
+  can resolve at camera distance (default `--min_scale_rel 2e-4` × extent ≈ 1e-3 on Lego).
+- **Full-image training** (`--renderer tiles`), as 3DGS.
+
+**Lego with Melissa's 3DGS hyperparameters** (400×400, 7K iterations, white background, 200 test views,
+3DGS densification/opacity-reset schedule over the whole run; `scripts/run_lego_melissa_settings.sh`):
+
+| | Primitives | Params | PSNR | SSIM | LPIPS | Train | Render |
+|---|---|---|---|---|---|---|---|
+| 3DGS (Melissa, Colab T4) | 219,642 | 12.96M | **34.01** | 0.984 | 0.015 | 2.4 min | 205 FPS |
+| **Ours, full-image (stage 2), 8K budget** | 7,997 | 5.46M | **27.11** | 0.932 | 0.075 | 118.6 min | 16 FPS |
+| Ours, patch training, 8K, 7K iters (Dec 4) | 7,930 | 5.4M | 19.53 | 0.781 | 0.220 | 8.4 min | — |
+| Ours, patch training, 8K, 30K iters (Dec 4) | 7,990 | 5.5M | 22.46 | 0.842 | 0.156 | 36.9 min | — |
+
+- Full-image training gives **+7.6 dB** over patch training at the same budget and iterations: patches
+  were the main training handicap.
+- Still 6.9 dB below 3DGS, with 27× fewer primitives (2.4× fewer parameters). 3DGS capped at 8K is the
+  missing fair comparison.
+- **32K run interrupted:** Windows Update rebooted the laptop at 06:30 (build 26200 → 26300), killing the
+  run at iteration 3,800 of 7,000 (loss 0.015 vs 0.021 for the 8K run at the end). Log kept in
+  `results/2026-12-04_lego_melissa_settings/ours_tiles_32k_incomplete/`. Training keeps no checkpoints yet.

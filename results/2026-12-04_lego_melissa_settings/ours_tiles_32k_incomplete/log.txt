@@ -1,0 +1,74 @@
+args: {"source": "data/nerf_synthetic/lego", "model_path": "output/melissa_settings_lego_tiles_32k", "white_background": true, "resolution": 2.0, "iterations": 7000, "init_prims": 2000, "max_prims": 32000, "attention": "exact", "d_qk": 16, "hidden": 16, "z_bins": 32, "rf_features": 32, "sh_degree": 3, "samples": 8, "backend": "triton", "kernel_precision": "ieee", "max_hits": 64, "renderer": "tiles", "patch_tiles": 4, "lambda_dssim": 0.2, "densify_rule": "threshold", "densify_grad_threshold": 0.0002, "densify_frac": 0.05, "densify_from": 500, "densify_until": 2.143, "densify_interval": 100, "opacity_reset_interval": 3000, "max_screen_size": 0, "init": "carve", "opacity_lr": 0.05, "min_scale_rel": 0.0002, "attn_lr": 0.002, "test_every": 1, "seed": 0}
+train views 100, test views 200, 400x400, extent 5.202
+init: 2000 points from space carving
+[1/7000] loss 0.1233 | prims 2000 | cand/px 123.5 | sh 0 | 0.0 min
+[100/7000] loss 0.0951 | prims 2000 | cand/px 88.5 | sh 0 | 2.2 min
+[200/7000] loss 0.0799 | prims 2000 | cand/px 82.6 | sh 0 | 4.2 min
+[300/7000] loss 0.0768 | prims 2000 | cand/px 113.3 | sh 0 | 6.1 min
+[400/7000] loss 0.0697 | prims 2000 | cand/px 99.7 | sh 0 | 7.9 min
+[500/7000] loss 0.0678 | prims 2000 | cand/px 82.3 | sh 0 | 9.6 min
+[600] densify/prune: 2000 -> 2483 primitives
+[600/7000] loss 0.0695 | prims 2483 | cand/px 79.0 | sh 0 | 11.3 min
+[700] densify/prune: 2483 -> 3404 primitives
+[700/7000] loss 0.0647 | prims 3404 | cand/px 118.0 | sh 0 | 12.8 min
+[800] densify/prune: 3404 -> 4829 primitives
+[800/7000] loss 0.0587 | prims 4829 | cand/px 112.6 | sh 0 | 14.4 min
+[900] densify/prune: 4829 -> 6819 primitives
+[900/7000] loss 0.0523 | prims 6819 | cand/px 117.8 | sh 0 | 16.0 min
+[1000] densify/prune: 6819 -> 9533 primitives
+[1000/7000] loss 0.0490 | prims 9533 | cand/px 117.6 | sh 1 | 17.9 min
+[1100] densify/prune: 9533 -> 12928 primitives
+[1100/7000] loss 0.0427 | prims 12928 | cand/px 158.0 | sh 1 | 19.9 min
+[1200] densify/prune: 12928 -> 16898 primitives
+[1200/7000] loss 0.0413 | prims 16898 | cand/px 188.8 | sh 1 | 22.3 min
+[1300] densify/prune: 16898 -> 21604 primitives
+[1300/7000] loss 0.0378 | prims 21604 | cand/px 253.8 | sh 1 | 25.0 min
+[1400] densify/prune: 21604 -> 26964 primitives
+[1400/7000] loss 0.0361 | prims 26964 | cand/px 243.3 | sh 1 | 28.0 min
+[1500] densify/prune: 26964 -> 31927 primitives
+[1500/7000] loss 0.0363 | prims 31927 | cand/px 373.3 | sh 1 | 31.5 min
+[1600] densify/prune: 31927 -> 31931 primitives
+[1600/7000] loss 0.0340 | prims 31931 | cand/px 401.1 | sh 1 | 35.3 min
+[1700] densify/prune: 31931 -> 31953 primitives
+[1700/7000] loss 0.0314 | prims 31953 | cand/px 448.5 | sh 1 | 39.3 min
+[1800] densify/prune: 31953 -> 31940 primitives
+[1800/7000] loss 0.0297 | prims 31940 | cand/px 450.0 | sh 1 | 43.4 min
+[1900] densify/prune: 31940 -> 31964 primitives
+[1900/7000] loss 0.0273 | prims 31964 | cand/px 509.7 | sh 1 | 47.4 min
+[2000] densify/prune: 31964 -> 31960 primitives
+[2000/7000] loss 0.0257 | prims 31960 | cand/px 539.0 | sh 2 | 51.6 min
+[2100] densify/prune: 31960 -> 31978 primitives
+[2100/7000] loss 0.0236 | prims 31978 | cand/px 545.6 | sh 2 | 55.7 min
+[2200] densify/prune: 31978 -> 31965 primitives
+[2200/7000] loss 0.0235 | prims 31965 | cand/px 607.7 | sh 2 | 59.7 min
+[2300] densify/prune: 31965 -> 31975 primitives
+[2300/7000] loss 0.0218 | prims 31975 | cand/px 517.5 | sh 2 | 63.9 min
+[2400] densify/prune: 31975 -> 31974 primitives
+[2400/7000] loss 0.0218 | prims 31974 | cand/px 619.8 | sh 2 | 68.1 min
+[2500] densify/prune: 31974 -> 31972 primitives
+[2500/7000] loss 0.0206 | prims 31972 | cand/px 626.5 | sh 2 | 72.2 min
+[2600] densify/prune: 31972 -> 31974 primitives
+[2600/7000] loss 0.0210 | prims 31974 | cand/px 638.2 | sh 2 | 76.2 min
+[2700] densify/prune: 31974 -> 31977 primitives
+[2700/7000] loss 0.0197 | prims 31977 | cand/px 659.2 | sh 2 | 80.3 min
+[2800/7000] loss 0.0204 | prims 31977 | cand/px 665.5 | sh 2 | 84.4 min
+[2900] densify/prune: 31977 -> 31978 primitives
+[2900/7000] loss 0.0189 | prims 31978 | cand/px 666.5 | sh 2 | 88.5 min
+[3000] densify/prune: 31978 -> 31971 primitives
+[3000/7000] loss 0.0186 | prims 31971 | cand/px 637.4 | sh 3 | 92.6 min
+[3100] densify/prune: 31971 -> 28366 primitives
+[3100/7000] loss 0.0230 | prims 28366 | cand/px 634.5 | sh 3 | 97.5 min
+[3200] densify/prune: 28366 -> 31899 primitives
+[3200/7000] loss 0.0184 | prims 31899 | cand/px 339.3 | sh 3 | 101.0 min
+[3300] densify/prune: 31899 -> 31930 primitives
+[3300/7000] loss 0.0183 | prims 31930 | cand/px 359.7 | sh 3 | 104.7 min
+[3400] densify/prune: 31930 -> 31956 primitives
+[3400/7000] loss 0.0175 | prims 31956 | cand/px 387.8 | sh 3 | 108.3 min
+[3500] densify/prune: 31956 -> 31952 primitives
+[3500/7000] loss 0.0166 | prims 31952 | cand/px 364.5 | sh 3 | 112.0 min
+[3600] densify/prune: 31952 -> 31967 primitives
+[3600/7000] loss 0.0158 | prims 31967 | cand/px 352.3 | sh 3 | 115.6 min
+[3700] densify/prune: 31967 -> 31972 primitives
+[3700/7000] loss 0.0152 | prims 31972 | cand/px 337.8 | sh 3 | 119.2 min
+[3800] densify/prune: 31972 -> 31964 primitives
+[3800/7000] loss 0.0150 | prims 31964 | cand/px 330.4 | sh 3 | 122.8 min
