@@ -8,11 +8,13 @@
 #     rand_color  equal start + colour head (colour varies across each primitive, --color_uv)
 # Order = importance, so a partial run is still useful. Every run is skipped if finished and resumes
 # from its checkpoint if interrupted: just run the script again.
-#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] bash scripts/run_three_scenes.sh
+#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] bash scripts/run_three_scenes.sh
+# BUDGETS applies to our runs; the 3DGS baselines always include 8K and 32K (a few minutes each).
 set -eo pipefail
 PY=${PY:-python}
 SCENES=${SCENES:-lego chair ficus}
 SEEDS=${SEEDS:-0}
+BUDGETS=${BUDGETS:-8000 32000}
 export PY
 
 ours() {   # scene variant budget seed
@@ -35,7 +37,7 @@ for s in $SCENES; do SCENE=$s bash scripts/run_kerbl_local.sh full 8k 32k > "out
 for seed in $SEEDS; do
     for variant in rand_color rand carve; do
         for s in $SCENES; do
-            for budget in 8000 32000; do ours "$s" "$variant" "$budget" "$seed"; done
+            for budget in $BUDGETS; do ours "$s" "$variant" "$budget" "$seed"; done
         done
     done
 done
