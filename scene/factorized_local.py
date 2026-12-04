@@ -54,6 +54,8 @@ class LocalFactorizedModel(nn.Module):
         self.d_qk, self.hidden, self.K = d_qk, hidden, num_z_bins
         self.attention = attention
         self.device = device
+        self.backend = "torch"            # "torch" or "triton" (fused kernels), see optical_depth()
+        self.kernel_precision = "ieee"    # "ieee" (fp32) or "tf32" matrix products in the kernels
         self.p = {}                       # name -> nn.Parameter, all with leading dim N
         self.optimizer = None
         # depth grid in normalised units w_hat = w / (3 sw) in [-1, 1]
@@ -171,6 +173,18 @@ class LocalFactorizedModel(nn.Module):
         k1 = pk.gather(1, (j0 + 1)[..., None].expand(-1, -1, pk.shape[-1]))
         num = (phiq * (k0 * (1 - a)[..., None] + k1 * a[..., None])).sum(-1)
         return num / denom.clamp_min(1e-20)
+
+    def optical_depth(self, prim, x, dt):
+        """tau = dt * sum_s sigma(x_s) for each (ray, primitive) pair; x (P,S,3), dt (P,).
+        backend "triton" uses the fused kernels in gaussian_renderer/factorized_kernels.py (exact attention
+        only; see docs/kernels.md); "torch" uses density() below. Both give the same values and gradients."""
+        if self.backend == "triton" and self.attention == "exact":
+            from gaussian_renderer.factorized_kernels import optical_depth_triton
+            rho = -torch.log1p(-self.opacities().clamp(max=0.999)).squeeze(-1)
+            return optical_depth_triton(prim, x, dt, self.p["xyz"], self.rotmats(), self.scales(), rho,
+                                        self.p["qw1"], self.p["qb1"], self.p["qw2"], self.p["qb2"],
+                                        self.k_grid(), self.prior, precision=self.kernel_precision)
+        return self.density(prim, x, self.k_grid()).sum(-1) * dt
 
     def density(self, idx, x_world, kg, R=None, s=None):
         """sigma for points x_world (P,S,3) belonging to primitives idx (P,)."""

@@ -163,9 +163,8 @@ def render_block(model, cam, rect, bg, samples=8, max_hits=64, cull=True, train=
         x = o[ray][:, None, :] + tt[..., None] * d[ray][:, None, :]     # (P,S,3)
         dt = (t1 - t0) / samples
 
-    kg = model.k_grid()
-    sigma = model.density(prim, x, kg)                                   # (P,S)
-    alpha = (1 - torch.exp(-(sigma.sum(-1) * dt))).clamp(max=0.999)      # (P,)
+    tau = model.optical_depth(prim, x, dt)                               # (P,) torch or fused Triton
+    alpha = (1 - torch.exp(-tau)).clamp(max=0.999)                       # (P,)
 
     # view-dependent colour (spherical harmonics), as in 3DGS
     feats = torch.cat([model.p["f_dc"], model.p["f_rest"]], 1)[prim].transpose(1, 2)  # (P,3,16)

@@ -176,6 +176,9 @@ def main():
     ap.add_argument("--rf_features", type=int, default=32, help="Performer random features")
     ap.add_argument("--sh_degree", type=int, default=3)
     ap.add_argument("--samples", type=int, default=8, help="samples per primitive segment")
+    ap.add_argument("--backend", choices=["torch", "triton"], default="torch",
+                    help="optical depth: plain PyTorch or fused Triton kernels (docs/kernels.md)")
+    ap.add_argument("--kernel_precision", choices=["ieee", "tf32"], default="ieee")
     ap.add_argument("--max_hits", type=int, default=64, help="max primitives composited per ray")
     ap.add_argument("--patch_tiles", type=int, default=4, help="training patch = N x N tiles of 16px")
     ap.add_argument("--lambda_dssim", type=float, default=0.2)
@@ -205,6 +208,7 @@ def main():
 
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev)
+    model.backend, model.kernel_precision = args.backend, args.kernel_precision
     if blender and train[0]["mask"] is not None:
         xyz, rgb = carve_init(train, args.init_prims, device=dev)
         log(f"init: {xyz.shape[0]} points from space carving")
@@ -271,7 +275,7 @@ def main():
 
     res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits)
     n_params = model.num_params()
-    res.update(method=f"Factorized v2 ({args.attention})", scene=os.path.basename(args.source.rstrip("/\\")),
+    res.update(method=f"Factorized v2 ({args.attention})", backend=args.backend, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
                primitives=model.N, trainable_parameters=n_params,
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
