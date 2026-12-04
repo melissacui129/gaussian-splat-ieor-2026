@@ -1,0 +1,71 @@
+# Work log — 2026-12-03 / 04
+
+**Author:** Shuorui(Ray) Li
+**Scope:** Insomnia (HPC) setup and workflow, baseline-code decision, first GPU kernel for the v2 renderer.
+Work was done with Claude Code (AI assistant) under my direction.
+
+## 1. Insomnia set up (branch `ray/hpc-workflow`)
+- Verified limits: account `edu`, partition `short`, QoS `free`; 12 h per job; ≤ 2 GPUs at once;
+  A6000 / L40 / L40S / H100 selectable with `--gres=gpu:<type>:1`. `edu` group storage is ~97% full.
+- Environment rebuilt (`hpc/setup_env.sbatch`): the Nov 28 failure was a missing `nvcc` on GPU nodes; it is
+  now installed into the conda env (CUDA 12.1). PyTorch 2.4.1, all 8 Blender scenes downloaded.
+  Pillow pinned to 10.4.0 because Kerbl's Blender loader fails on newer Pillow.
+- Reusable workflow: `hpc/run.sbatch`, `hpc/kerbl_paper.sbatch`, `hpc/local/hpc.sh`
+  (sync/submit/status/log/results), documented in `hpc/README.md`.
+- Smoke test: v2 pipeline passed on the cluster (300 iterations, H100).
+
+## 2. Baseline code decision: use the paper-era Kerbl code
+- The 3DGS paper's numbers come from `graphdeco-inria/gaussian-splatting@414b553` (Sept 2023). Our repo
+  carries the Oct 2024 version.
+- **The newer code mis-scores Blender scenes.** Its loader discards the white-composited ground truth and
+  reloads the raw image (black background), so a white-background render is scored against black and PSNR
+  is ~4 dB. This explains Aditi's 3.7 dB run on Nov 11. Training itself is fine; only scoring is wrong.
+- Decision: the benchmark reproduction uses `414b553` (the version Melissa's notebook used). It is cloned
+  locally (`../kerbl-paper-414b553`) and on the cluster. Its extensions are built into a separate folder
+  (`hpc/build_kerbl_paper.sbatch`, passed), and `hpc/kerbl_paper.sbatch` runs it.
+- Its smoke test is queued (cluster busy).
+- Scope agreed: **synthetic scenes first** (all 8, paper protocol); real scenes later.
+
+## 3. Fused Triton kernel for v2 (branch `ray/triton-kernels`)
+Why: matching the 3DGS training protocol (full image per step, 30K iterations) is infeasible with the
+pure-PyTorch renderer. Developed on the laptop with Triton (`triton-windows` 3.1); the same code runs on the
+cluster (Triton 3.0).
+
+- **What it does:** fuses the per-(ray, primitive) optical depth (samples, local frame, 2D Gaussian,
+  q-network, softmax over depths, interpolation) into one forward and one hand-written backward kernel.
+  Math and gradient derivation: `docs/kernels.md`.
+- **Correctness:** `tests/test_kernels.py`, all passing. Values and all nine gradients match the PyTorch
+  reference to ≤ 4e-6. On the trained Lego model, rendered image within 3.8e-6 and training gradients within
+  1.5e-5.
+- **Side finding:** the k-network output bias `kb2` has zero gradient (softmax shift invariance), so it is a
+  redundant parameter.
+
+### Benchmark (RTX 4070 Laptop, trained Lego model, 7,425 primitives)
+| | PyTorch | Triton (fp32) |
+|---|---|---|
+| Train step, 64×64 patch | 240 ms, 2.5 GB | **104 ms, 0.9 GB** |
+| Train step, full 400×400 image | out of memory | 8.0 s, 7.3 GB |
+| Train step, full 800×800 image | out of memory | out of memory (8 GB GPU) |
+| Render 400×400 | 1.10 s | 0.75 s |
+| Render 800×800 | 7.3 s | **2.2 s** |
+
+TF32 mode gives almost no extra speed (6.96 s vs 7.99 s per full-image step).
+
+### Where the time goes now (profile of one full 400×400 training step)
+- **Too many candidates:** 43.7 million (pixel, primitive) candidate pairs for 160K pixels (273 per pixel),
+  of which 10 million (62 per pixel) actually hit. Primitives are large and overlap heavily (the problem
+  found on Nov 28).
+- The remaining PyTorch steps dominate: the ray-box test on all candidates (~0.9 s), gathers/copies of
+  per-pair data, sorting, compositing and their autograd. The new backward kernel itself takes ~1.3 s.
+
+**Conclusion:** stage 1 roughly halves time and memory per step, but full-image training at paper settings
+needs more:
+1. **Stage 2: fuse the whole tile pipeline** (candidates → hits → blending) into kernels, as 3DGS does, so
+   per-pair data is never written to memory.
+2. **Fix the overlap problem** in densification, which multiplies every cost by ~4×.
+
+## Open items
+- Kerbl paper-era smoke test (queued), then the 8-scene reproduction.
+- Stage 2 kernel and the overlap fix.
+- Remove `kb2`.
+- Two uncommitted local changes in `hpc/` (array script deleted, Blender warning removed) to confirm.
