@@ -69,3 +69,31 @@ needs more:
 - Stage 2 kernel and the overlap fix.
 - Remove `kb2`.
 - Two uncommitted local changes in `hpc/` (array script deleted, Blender warning removed) to confirm.
+
+## 4. Dec 4: screen bounds, 3DGS-aligned recipe, first comparisons
+- **Tighter screen bounds** (8 projected box corners instead of a sphere): candidates per pixel 273 → 142 on
+  Lego, culled = brute force to 9e-7, 400×400 render 754 → 627 ms.
+- **Training recipe aligned with 3DGS** (`docs/training_recipe.md`): threshold densification on a
+  screen-space gradient, 3DGS schedule, opacity reset, world-size pruning, opacity LR 0.05, random init.
+  The primitive budget is kept.
+
+Lego, 400×400, 7K iterations, budget 8K, all 200 test views (laptop, Triton backend):
+
+| Recipe | PSNR | SSIM | LPIPS | Primitives | Train |
+|---|---|---|---|---|---|
+| Nov-28 recipe (PyTorch backend) | 20.04 | 0.786 | 0.221 | 7,425 | 23.8 min |
+| 3DGS recipe, random init (8K points) | 16.40 | 0.718 | 0.290 | 7,830 | 9.2 min |
+| 3DGS recipe, carving init (2K points) | 19.53 | 0.781 | 0.220 | 7,930 | 8.4 min |
+
+- Under a fixed budget the 3DGS growth rules do not help: nearly everything qualifies, the budget fills
+  by iteration ~1,700, and random init wastes it. Carving init stays the better choice for our model.
+- **The 64-hits-per-ray cap is not the bottleneck:** re-scoring model B with caps 64 / 128 / 256 / 1024 gives
+  19.57 / 19.29 / 19.18 / 19.18 dB. Far primitives are occluded anyway.
+- Training is 2.6–2.8× faster than Nov 28 (kernel + bounds).
+
+**Next diagnostics:**
+1. Undertraining? The same as B at 30K iterations is running on the laptop.
+2. **Fair baseline:** Kerbl 3DGS capped at the same 8K budget (`scripts/kerbl_capped.py`, a wrapper that limits
+   growth and initial points without editing the paper code). Lego at 400×400, 7K and 30K iterations, queued
+   on Insomnia. If capped 3DGS also lands near 20 dB, our model is competitive at equal count; if it reaches
+   ~30, our primitive is the limit.
