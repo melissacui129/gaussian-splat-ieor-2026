@@ -4,6 +4,8 @@
 # this repo, hpc/kerbl.sbatch, scores Blender scenes against black-background ground truth.)
 #
 #   sbatch -J kp-lego-30k hpc/kerbl_paper.sbatch lego output/kerbl_paper/lego_r1_30k 30000 -r 1
+# Capped at a primitive budget (scripts/kerbl_capped.py):
+#   sbatch --export=ALL,KERBL_MAX_GAUSSIANS=8000 -J kpcap ... hpc/kerbl_paper.sbatch ...
 # Arguments: <scene> <output dir, relative to this repo> <iterations> [extra train.py args]
 # Needs hpc/build_kerbl_paper.sbatch to have run once.
 #SBATCH --account=edu
@@ -21,8 +23,11 @@ export PYTHONPATH="$WORK/ext/kerbl-paper-414b553${PYTHONPATH:+:$PYTHONPATH}"
 SCENE=$1; OUT=$REPO/$2; ITERS=$3; shift 3
 echo "job $SLURM_JOB_ID on $(hostname) | $(nvidia-smi --query-gpu=name --format=csv,noheader) | kerbl $(git -C "$P" rev-parse --short HEAD) | scripts $(git rev-parse --short HEAD)"
 cd "$P"
+# Optional primitive budget (fair equal-count baseline): KERBL_MAX_GAUSSIANS=<n> [KERBL_INIT_POINTS=<n>]
+TRAIN=train.py
+if [ -n "${KERBL_MAX_GAUSSIANS:-}" ]; then TRAIN="$REPO/scripts/kerbl_capped.py"; fi
 START=$(date +%s)
-python train.py -s "$REPO/data/nerf_synthetic/$SCENE" -m "$OUT" --eval -w --iterations "$ITERS" \
+python "$TRAIN" -s "$REPO/data/nerf_synthetic/$SCENE" -m "$OUT" --eval -w --iterations "$ITERS" \
     --test_iterations -1 --save_iterations "$ITERS" --quiet "$@"
 echo "train_seconds $(( $(date +%s) - START ))" | tee "$OUT/train_time.txt"
 python render.py -m "$OUT" --iteration "$ITERS" --skip_train --quiet
