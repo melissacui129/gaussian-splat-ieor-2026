@@ -56,6 +56,12 @@ class LocalFactorizedModel(nn.Module):
         self.device = device
         self.backend = "torch"            # "torch" or "triton" (fused kernels), see optical_depth()
         self.kernel_precision = "ieee"    # "ieee" (fp32) or "tf32" matrix products in the kernels
+        # Minimum scale (world units). Training can collapse primitives into sheets thinner than float32
+        # can resolve at camera distance (e.g. 1e-6 at distance 4, where positions are only resolved to
+        # ~5e-7), which makes the sampled optical depth numerically unstable. train_factorized.py sets
+        # this to --min_scale_rel * scene extent (default 2e-4, ~1e-3 on Blender scenes: below one pixel's
+        # footprint at 800x800). 0 = no floor (models trained before 2026-12-04).
+        self.min_scale = 0.0
         self.p = {}                       # name -> nn.Parameter, all with leading dim N
         self.optimizer = None
         # depth grid in normalised units w_hat = w / (3 sw) in [-1, 1]
@@ -110,7 +116,8 @@ class LocalFactorizedModel(nn.Module):
 
     # ------------------------------------------------------------ properties
     def scales(self):
-        return torch.exp(self.p["scaling"])
+        s = torch.exp(self.p["scaling"])
+        return s.clamp_min(self.min_scale) if self.min_scale > 0 else s
 
     def opacities(self):
         return torch.sigmoid(self.p["opacity"])
@@ -345,6 +352,7 @@ class LocalFactorizedModel(nn.Module):
     def state(self):
         return {"p": {k: v.detach().cpu() for k, v in self.p.items()},
                 "active_sh_degree": self.active_sh_degree,
+                "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
                                num_z_bins=self.K, attention=self.attention),
                 "omega": getattr(self, "omega", None)}
@@ -354,6 +362,7 @@ class LocalFactorizedModel(nn.Module):
         m = cls(device=device, **st["config"])
         m.p = {k: nn.Parameter(v.to(device)) for k, v in st["p"].items()}
         m.active_sh_degree = st["active_sh_degree"]
+        m.min_scale = st.get("min_scale", 0.0)
         if st.get("omega") is not None:
             m.omega = st["omega"].to(device)
         m._reset_stats(m.N)

@@ -202,6 +202,9 @@ def main():
     ap.add_argument("--init", choices=["random", "carve"], default="random",
                     help="Blender scenes: random points in [-1.3, 1.3]^3 as 3DGS, or space carving")
     ap.add_argument("--opacity_lr", type=float, default=0.05)
+    ap.add_argument("--min_scale_rel", type=float, default=2e-4,
+                    help="floor on primitive scales, as a fraction of the scene extent (numerical stability "
+                         "of very thin primitives; see LocalFactorizedModel.min_scale). 0 disables")
     ap.add_argument("--attn_lr", type=float, default=2e-3, help="q/k networks (no 3DGS equivalent)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
@@ -224,6 +227,7 @@ def main():
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
+    model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
         # as 3DGS readNerfSyntheticInfo: uniform points in [-1.3, 1.3]^3, near-grey colour (SH ~ 0)
         xyz = torch.rand(args.init_prims, 3) * 2.6 - 1.3
