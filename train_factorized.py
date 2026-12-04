@@ -20,7 +20,8 @@ from PIL import Image
 import factorized_compat  # noqa: F401  (lets this run without Kerbl's compiled CUDA extensions)
 from scene.dataset_readers import sceneLoadTypeCallbacks
 from scene.factorized_local import LocalFactorizedModel
-from gaussian_renderer.factorized_splat import Cam, render_block, render_image, TILE
+from gaussian_renderer.factorized_splat import Cam, render_block, render_image, TILE, _tile_rects
+from gaussian_renderer.factorized_tiles import prepare as prepare_tiles, render_tiles_triton
 from utils.general_utils import get_expon_lr_func
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, ssim
@@ -116,7 +117,7 @@ def carve_init(train, n_init, bound=1.5, n_samples=400_000, device="cuda"):
 
 # ---------------------------------------------------------------- eval
 @torch.no_grad()
-def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5):
+def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="patch", precision="ieee"):
     from lpipsPyTorch.modules.lpips import LPIPS
     lp = LPIPS("vgg", "0.1").to(bg.device).eval()
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
@@ -124,7 +125,13 @@ def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5):
     agg = {"candidates": 0, "hits": 0, "truncated": 0, "rays": 0}
     for i, v in enumerate(views):
         torch.cuda.synchronize(); t = time.perf_counter()
-        img, st = render_image(model, v["cam"], bg, samples, max_hits)
+        if renderer == "tiles":
+            prep = prepare_tiles(model, v["cam"])
+            img = render_tiles_triton(*prep, v["cam"], bg, samples, 0.0, precision=precision)
+            st = {"candidates": int(prep[2][-1]) * TILE * TILE, "hits": 0, "truncated": 0,
+                  "rays": v["cam"].W * v["cam"].H}       # candidates = tile entries x pixels per tile
+        else:
+            img, st = render_image(model, v["cam"], bg, samples, max_hits)
         torch.cuda.synchronize(); times.append(time.perf_counter() - t)
         for k in agg:
             agg[k] += st[k]
@@ -181,6 +188,9 @@ def main():
                     help="optical depth: plain PyTorch or fused Triton kernels (docs/kernels.md)")
     ap.add_argument("--kernel_precision", choices=["ieee", "tf32"], default="ieee")
     ap.add_argument("--max_hits", type=int, default=64, help="max primitives composited per ray")
+    ap.add_argument("--renderer", choices=["patch", "tiles"], default="patch",
+                    help="patch: stage-1 renderer on a random patch per step; tiles: stage-2 fused tile "
+                         "renderer on the full image per step, as 3DGS (docs/kernels.md section 7)")
     ap.add_argument("--patch_tiles", type=int, default=4, help="training patch = N x N tiles of 16px")
     ap.add_argument("--lambda_dssim", type=float, default=0.2)
     # Training recipe. Defaults follow the paper-era 3DGS code (arguments/__init__.py, train.py at 414b553)
@@ -263,12 +273,24 @@ def main():
 
         v = random.choice(train)
         c = v["cam"]
-        ntx, nty = math.ceil(c.W / TILE), math.ceil(c.H / TILE)
-        p = min(args.patch_tiles, ntx, nty)
-        tx, ty = random.randint(0, ntx - p), random.randint(0, nty - p)
-        img, st = render_block(model, c, (tx, tx + p - 1, ty, ty + p - 1), bg,
-                               args.samples, args.max_hits, cull=True, train=True)
-        gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
+        if args.renderer == "tiles":
+            # full image, as 3DGS; a random global offset of the 8 sample positions per step plays the
+            # role of the stratified jitter of the patch renderer
+            prep = prepare_tiles(model, c)
+            out = render_tiles_triton(*prep, c, bg, args.samples, random.uniform(-0.5, 0.5),
+                                      precision=args.kernel_precision)
+            img = out.permute(1, 2, 0)
+            gt = v["img"].float() / 255.0
+            with torch.no_grad():
+                st = {"hit_prims": torch.unique(prep[1]), "radii": _tile_rects(model, c)[5],
+                      "hits": int(prep[2][-1]) * TILE * TILE, "rays": c.W * c.H}
+        else:
+            ntx, nty = math.ceil(c.W / TILE), math.ceil(c.H / TILE)
+            p = min(args.patch_tiles, ntx, nty)
+            tx, ty = random.randint(0, ntx - p), random.randint(0, nty - p)
+            img, st = render_block(model, c, (tx, tx + p - 1, ty, ty + p - 1), bg,
+                                   args.samples, args.max_hits, cull=True, train=True)
+            gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
         pred, gtp = img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]
         loss = (1 - args.lambda_dssim) * l1_loss(pred, gtp) + args.lambda_dssim * (1 - ssim(pred, gtp))
         model.optimizer.zero_grad(set_to_none=True)
@@ -300,7 +322,8 @@ def main():
 
         ema = loss.item() if ema is None else 0.95 * ema + 0.05 * loss.item()
         if it % 100 == 0 or it == 1:
-            log(f"[{it}/{args.iterations}] loss {ema:.4f} | prims {model.N} | hits/px "
+            log(f"[{it}/{args.iterations}] loss {ema:.4f} | prims {model.N} | "
+                f"{'cand' if args.renderer == 'tiles' else 'hits'}/px "
                 f"{st['hits'] / st['rays']:.1f} | sh {model.active_sh_degree} | "
                 f"{(time.perf_counter() - t_start) / 60:.1f} min")
 
@@ -308,12 +331,16 @@ def main():
     peak_mib = torch.cuda.max_memory_allocated() / 2 ** 20
     torch.save(model.state(), os.path.join(args.model_path, "model.pt"))
 
-    diff = verify_culling(model, test[0], bg, args.samples)
-    log(f"culling check: max |culled - brute force| = {diff:.2e}")
+    if args.renderer == "patch":
+        diff = verify_culling(model, test[0], bg, args.samples)
+        log(f"culling check: max |culled - brute force| = {diff:.2e}")
+    else:
+        diff = None      # the tile kernels are checked against their reference in tests/test_tiles.py
 
-    res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits)
+    res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits,
+                   renderer=args.renderer, precision=args.kernel_precision)
     n_params = model.num_params()
-    res.update(method=f"Factorized v2 ({args.attention})", backend=args.backend, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
+    res.update(method=f"Factorized v2 ({args.attention})", backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
                primitives=model.N, trainable_parameters=n_params,
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
