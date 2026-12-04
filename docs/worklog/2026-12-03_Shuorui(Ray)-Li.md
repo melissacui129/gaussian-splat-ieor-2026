@@ -162,3 +162,35 @@ Same settings as section 5, budget 32K (`results/2026-12-04_lego_melissa_setting
   Shrinking the per-primitive networks (smaller H/D, K, shared k-network) is the obvious lever.
 - Laptop cost: 4.0 h training (RTX 4070 Laptop), render 155 ms per 400×400 view.
 - Still missing: 3DGS capped at 8K / 32K primitives (the equal-count comparison).
+
+## 8. Dec 4: equal-primitive-count comparison, everything on the laptop
+Paper-era 3DGS (414b553) built and run on the laptop (`docs/local_kerbl_build.md`,
+`scripts/run_kerbl_lego_local.sh`), same settings as Melissa's baseline. The uncapped run reproduces her
+numbers exactly (34.01 / 0.984 / 0.015), so the local build is trustworthy. 3DGS capped at 8K / 32K uses
+`scripts/kerbl_capped.py` (same capping rule as ours). Comparison notebook: `testing/compare_lego_local.ipynb`;
+results in `results/2026-12-04_lego_melissa_settings/kerbl_{full,8k,32k}/`.
+
+| Lego 400×400, 7K iters, RTX 4070 Laptop | Primitives | Params | PSNR | SSIM | LPIPS | Train | Render |
+|---|---|---|---|---|---|---|---|
+| 3DGS uncapped | 220,423 | 13.00M | 34.01 | 0.984 | 0.015 | 9.6 min | 2.8 ms (353 FPS) |
+| 3DGS capped 32K | 31,999 | 1.89M | **32.31** | 0.973 | 0.028 | 1.8 min | 1.1 ms |
+| Ours, 32K | 31,990 | 21.85M | 30.59 | 0.961 | 0.039 | 239.9 min | 155 ms |
+| 3DGS capped 8K | 8,000 | 0.47M | **29.22** | 0.944 | 0.065 | 3.2 min | 0.9 ms |
+| Ours, 8K | 7,997 | 5.46M | 27.11 | 0.932 | 0.075 | 118.6 min | 63 ms |
+
+**Result: at equal primitive count, 3DGS is still better** (−2.1 dB at 8K, −1.7 dB at 32K), while our
+model has 11.6× more parameters and is ~60–140× slower to render. The gap narrows with more primitives.
+So far the richer primitive does not pay for itself on Lego.
+
+Possible reasons, to test next (cheapest first):
+1. **Initialisation confound:** capped 3DGS starts from budget-many random points (8K / 32K), ours from 2K
+   carved points, so 3DGS has its full budget from iteration 1. Run ours with the same init.
+2. **Training length:** 7K iterations may suit 59-parameter Gaussians but not our 624 network parameters
+   per primitive (attention-net learning rate was never tuned).
+3. **The depth profile may not be what limits quality on Lego** (opaque, surface-like geometry where one
+   Gaussian per surface patch is enough); scenes with thin or semi-transparent structure (ficus, ship,
+   real scenes) may favour a non-Gaussian depth profile more.
+4. Smaller networks (fewer parameters, faster) are needed anyway for a fair size comparison.
+
+Timing is noisy on the laptop (3DGS trained at 15–80 it/s; 9.6 min here vs 2.4 min on Melissa's T4), but
+the orders of magnitude are not in doubt.

@@ -1,0 +1,1 @@
+Namespace(sh_degree=3, source_path='<repo>\\data\\nerf_synthetic\\lego', model_path='<repo>/output/kerbl_lego_melissa_8k', images='images', resolution=2, white_background=True, data_device='cpu', eval=True)
