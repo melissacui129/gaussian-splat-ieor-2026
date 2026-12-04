@@ -30,7 +30,7 @@ nvcc --version | tail -1
 PY=$ENV/bin/python
 $PY -c "import torch" 2>/dev/null || \
   $PY -m pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
-$PY -m pip install -q plyfile tqdm opencv-python-headless joblib "numpy<2" huggingface_hub pandas matplotlib
+$PY -m pip install -q plyfile tqdm opencv-python-headless joblib "numpy<2" huggingface_hub pandas matplotlib "Pillow==10.4.0"   # Kerbl's Blender loader breaks on Pillow >= 11
 
 # A6000 = 8.6, L40/L40S = 8.9, H100 = 9.0
 export TORCH_CUDA_ARCH_LIST="8.6;8.9;9.0"
