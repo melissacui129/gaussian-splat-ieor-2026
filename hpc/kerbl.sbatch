@@ -1,4 +1,6 @@
 #!/bin/bash
+# WARNING: for NeRF-synthetic (Blender) scenes use hpc/kerbl_paper.sbatch instead. This newer code scores
+# against black-background ground truth while rendering on white, giving ~4 dB PSNR (found 2026-12-03).
 # Kerbl 3DGS baseline: train + render test views + metrics (official scripts).
 #   sbatch -J kerbl-lego-30k hpc/kerbl.sbatch lego output/kerbl_lego_30k_r1 30000 -r 1
 # Arguments: <scene> <output dir> <iterations> [extra train.py args]
