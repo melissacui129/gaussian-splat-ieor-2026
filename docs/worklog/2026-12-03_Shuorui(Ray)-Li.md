@@ -97,3 +97,10 @@ Lego, 400×400, 7K iterations, budget 8K, all 200 test views (laptop, Triton bac
    growth and initial points without editing the paper code). Lego at 400×400, 7K and 30K iterations, queued
    on Insomnia. If capped 3DGS also lands near 20 dB, our model is competitive at equal count; if it reaches
    ~30, our primitive is the limit.
+
+### Undertraining check (laptop)
+Same as recipe B but 30K iterations: **22.46 dB** / SSIM 0.842 / LPIPS 0.156 (vs 19.53 dB at 7K), 7,990
+primitives, hits per pixel 64 → 37, 36.9 min. v2 is clearly undertrained at 7K with 64×64 patches: each
+step sees ~1/39 of an image. This supports full-image training (stage 2 kernel).
+
+Paper-era Kerbl smoke test on Insomnia passed: Lego, 500 iterations, 400×400 → 22.7 dB (newer code: 4.2 dB).
