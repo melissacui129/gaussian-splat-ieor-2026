@@ -130,7 +130,8 @@ Paper-era Kerbl smoke test on Insomnia passed: Lego, 500 iterations, 400×400 �
   missing fair comparison.
 - **32K run interrupted:** Windows Update rebooted the laptop at 06:30 (build 26200 → 26300), killing the
   run at iteration 3,800 of 7,000 (loss 0.015 vs 0.021 for the 8K run at the end). Log kept in
-  `results/2026-12-04_lego_melissa_settings/ours_tiles_32k_incomplete/`. Training keeps no checkpoints yet.
+  `results/2026-12-04_lego_melissa_settings/ours_tiles_32k_incomplete/` (removed once the rerun finished,
+  see section 7). Training kept no checkpoints then (added in section 6).
 
 ## 6. Dec 4: checkpoint / resume, 32K run restarted
 - `train_factorized.py` now saves `<model_path>/checkpoint.pt` every 500 iterations (`--checkpoint_every`):
@@ -143,3 +144,21 @@ Paper-era Kerbl smoke test on Insomnia passed: Lego, 500 iterations, 400×400 �
   after the iteration-20 checkpoint and resumed reproduces the uninterrupted run: same primitive count
   at every densification step (840, 974, 1527, 1580, 1989), PSNR equal to 1e-5.
 - 32K Lego run restarted from scratch with checkpoints (~4 h on the laptop).
+
+## 7. Dec 4: 32K run finished
+Same settings as section 5, budget 32K (`results/2026-12-04_lego_melissa_settings/ours_tiles_32k/`):
+
+| Lego 400×400, 7K iters | Primitives | Params | Params/prim | PSNR | SSIM | LPIPS | Train | Render |
+|---|---|---|---|---|---|---|---|---|
+| 3DGS (Melissa, Colab T4) | 219,642 | 12.96M | 59 | **34.01** | 0.984 | 0.015 | 2.4 min | 205 FPS |
+| **Ours, 32K budget** | 31,990 | 21.85M | 683 | **30.59** | 0.961 | 0.039 | 239.9 min | 6.4 FPS |
+| Ours, 8K budget | 7,997 | 5.46M | 683 | 27.11 | 0.932 | 0.075 | 118.6 min | 16 FPS |
+
+- 4× the primitives gives +3.5 dB (27.11 → 30.59); the gap to 3DGS shrinks from 6.9 to 3.4 dB with
+  6.9× fewer primitives than 3DGS.
+- **But at 32K our model has 1.7× more parameters than 3DGS** (21.9M vs 13.0M): each primitive carries
+  683 parameters, mostly the q/k attention networks (3DGS: 59). Fewer primitives is the project's target,
+  but a fair report must also show parameters/memory; on a per-parameter basis 3DGS is still ahead.
+  Shrinking the per-primitive networks (smaller H/D, K, shared k-network) is the obvious lever.
+- Laptop cost: 4.0 h training (RTX 4070 Laptop), render 155 ms per 400×400 view.
+- Still missing: 3DGS capped at 8K / 32K primitives (the equal-count comparison).
