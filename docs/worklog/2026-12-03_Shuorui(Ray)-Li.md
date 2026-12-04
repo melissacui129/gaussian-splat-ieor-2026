@@ -131,3 +131,15 @@ Paper-era Kerbl smoke test on Insomnia passed: Lego, 500 iterations, 400×400 �
 - **32K run interrupted:** Windows Update rebooted the laptop at 06:30 (build 26200 → 26300), killing the
   run at iteration 3,800 of 7,000 (loss 0.015 vs 0.021 for the 8K run at the end). Log kept in
   `results/2026-12-04_lego_melissa_settings/ours_tiles_32k_incomplete/`. Training keeps no checkpoints yet.
+
+## 6. Dec 4: checkpoint / resume, 32K run restarted
+- `train_factorized.py` now saves `<model_path>/checkpoint.pt` every 500 iterations (`--checkpoint_every`):
+  model, Adam moments, densification statistics, all random-generator states, iteration, elapsed time.
+  `--resume` continues from it (log appended, `train_minutes` includes the time before the interruption);
+  a run that already finished (metrics.json, no checkpoint) is skipped; the checkpoint is deleted after
+  evaluation. `scripts/run_lego_melissa_settings.sh` passes `--resume`, so rerunning it after a reboot
+  continues where it stopped.
+- Check: a 60-iteration Lego run (100×100, densification every 10 iterations, opacity reset at 30) killed
+  after the iteration-20 checkpoint and resumed reproduces the uninterrupted run: same primitive count
+  at every densification step (840, 974, 1527, 1580, 1989), PSNR equal to 1e-5.
+- 32K Lego run restarted from scratch with checkpoints (~4 h on the laptop).

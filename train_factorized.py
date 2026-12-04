@@ -218,14 +218,27 @@ def main():
     ap.add_argument("--attn_lr", type=float, default=2e-3, help="q/k networks (no 3DGS equivalent)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--checkpoint_every", type=int, default=500,
+                    help="save <model_path>/checkpoint.pt every k iterations (0 = never); removed once the "
+                         "run has finished and been evaluated")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <model_path>/checkpoint.pt if it exists (same arguments expected)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
     os.makedirs(args.model_path, exist_ok=True)
-    logf = open(os.path.join(args.model_path, "log.txt"), "w")
+    ckpt_path = os.path.join(args.model_path, "checkpoint.pt")
+    if args.resume and not os.path.exists(ckpt_path) and os.path.exists(os.path.join(args.model_path, "metrics.json")):
+        print(f"--resume: {args.model_path} has already finished (metrics.json, no checkpoint); skipping")
+        return
+    ckpt = torch.load(ckpt_path, weights_only=False) if args.resume and os.path.exists(ckpt_path) else None
+    logf = open(os.path.join(args.model_path, "log.txt"), "a" if ckpt is not None else "w")
     def log(*a):
         s = " ".join(str(x) for x in a); print(s, flush=True); logf.write(s + "\n"); logf.flush()
+    if ckpt is not None:
+        log(f"=== resuming from {ckpt_path} at iteration {ckpt['iteration']} "
+            f"({ckpt['train_seconds'] / 60:.1f} min of training so far) ===")
     log("args:", json.dumps(vars(args)))
 
     info, train, test, blender = load_views(args.source, args.white_background, args.resolution, dev)
@@ -258,13 +271,46 @@ def main():
     lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
-    model.setup_optimizer(lrs)
+
+    start_it, ema, prior_seconds = 1, None, 0.0
+    if ckpt is not None:
+        # replace the freshly initialised model by the saved one; restore Adam moments, the densification
+        # statistics and every random generator, so the run continues as if it had never stopped
+        # (up to the non-deterministic order of float atomics in the tile kernels)
+        model = LocalFactorizedModel.from_state(ckpt["model"], device=dev)
+        model.backend, model.kernel_precision = args.backend, args.kernel_precision
+        model.setup_optimizer(lrs)
+        for g in model.optimizer.param_groups:
+            st = ckpt["adam"].get(g["name"])
+            if st is not None:
+                model.optimizer.state[g["params"][0]] = {k: v.to(dev) if k != "step" else v for k, v in st.items()}
+        for k in ("grad_accum", "hit_count", "max_radii"):
+            setattr(model, k, ckpt["stats"][k].to(dev))
+        random.setstate(ckpt["rng"]["python"]); np.random.set_state(ckpt["rng"]["numpy"])
+        torch.set_rng_state(ckpt["rng"]["torch"]); torch.cuda.set_rng_state(ckpt["rng"]["cuda"])
+        start_it, ema, prior_seconds = ckpt["iteration"] + 1, ckpt["ema"], ckpt["train_seconds"]
+        del ckpt
+    else:
+        model.setup_optimizer(lrs)
+
+    def save_checkpoint(it):
+        """Everything needed to continue training after iteration `it` (written atomically)."""
+        adam = {g["name"]: {k: (v.detach().cpu() if torch.is_tensor(v) else v)
+                            for k, v in model.optimizer.state.get(g["params"][0], {}).items()}
+                for g in model.optimizer.param_groups}
+        tmp = ckpt_path + ".tmp"
+        torch.save({"iteration": it, "ema": ema, "train_seconds": time.perf_counter() - t_start,
+                    "model": model.state(), "adam": adam,
+                    "stats": {k: getattr(model, k).cpu() for k in ("grad_accum", "hit_count", "max_radii")},
+                    "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
+                            "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state()},
+                    "args": vars(args)}, tmp)
+        os.replace(tmp, ckpt_path)
 
     densify_until = int(args.densify_until * args.iterations)
     torch.cuda.reset_peak_memory_stats()
-    t_start = time.perf_counter()
-    ema = None
-    for it in range(1, args.iterations + 1):
+    t_start = time.perf_counter() - prior_seconds      # train_minutes counts time before a resume too
+    for it in range(start_it, args.iterations + 1):
         for g in model.optimizer.param_groups:
             if g["name"] == "xyz":
                 g["lr"] = xyz_lr(it)
@@ -326,6 +372,8 @@ def main():
                 f"{'cand' if args.renderer == 'tiles' else 'hits'}/px "
                 f"{st['hits'] / st['rays']:.1f} | sh {model.active_sh_degree} | "
                 f"{(time.perf_counter() - t_start) / 60:.1f} min")
+        if args.checkpoint_every and (it % args.checkpoint_every == 0 or it == args.iterations):
+            save_checkpoint(it)
 
     train_min = (time.perf_counter() - t_start) / 60
     peak_mib = torch.cuda.max_memory_allocated() / 2 ** 20
@@ -349,6 +397,8 @@ def main():
     with open(os.path.join(args.model_path, "metrics.json"), "w") as f:
         json.dump(res, f, indent=2)
     log(json.dumps(res, indent=2))
+    if os.path.exists(ckpt_path):
+        os.remove(ckpt_path)          # finished and evaluated: model.pt + metrics.json are the result
 
 
 if __name__ == "__main__":
