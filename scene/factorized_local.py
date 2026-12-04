@@ -203,16 +203,37 @@ class LocalFactorizedModel(nn.Module):
     def _reset_stats(self, n):
         self.grad_accum = torch.zeros(n, device=self.device)
         self.hit_count = torch.zeros(n, device=self.device)
+        self.max_radii = torch.zeros(n, device=self.device)   # max screen half-size seen (px), as 3DGS max_radii2D
 
     @torch.no_grad()
-    def add_densification_stats(self, hit_idx):
+    def add_densification_stats(self, hit_idx, grad=None, radii=None):
+        """Accumulate the densification statistic for primitives hit in this step.
+        grad (N,): per-primitive gradient magnitude to accumulate (default: world-space |dL/dxyz|, the
+        Nov-28 rule). train_factorized.py passes the 3DGS-equivalent screen-space gradient instead, see
+        screen_space_grad(). radii (N,): screen half-size in pixels, for the 3DGS screen-size pruning."""
         if self.p["xyz"].grad is None:
             return
-        g = self.p["xyz"].grad.norm(dim=-1)
+        g = self.p["xyz"].grad.norm(dim=-1) if grad is None else grad
         seen = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         seen[hit_idx] = True
         self.grad_accum[seen] += g[seen]
         self.hit_count[seen] += 1
+        if radii is not None:
+            self.max_radii[seen] = torch.maximum(self.max_radii[seen], radii[seen])
+
+    @torch.no_grad()
+    def screen_space_grad(self, cam, pixel_fraction):
+        """3DGS-equivalent densification gradient: |dL/d(projected centre)| in NDC units, as the 3DGS
+        rasterizer reports for means2D. Moving the centre by delta along the camera's x axis moves its
+        pixel by fx*delta/z, so dL/dpix_x = (g . e_x) z / fx, and NDC = 2 pix / W gives dL/dndc_x =
+        dL/dpix_x * W / 2 (same for y). `pixel_fraction` = loss pixels / full-image pixels: our loss is
+        a mean over a patch, which makes gradients larger by 1/pixel_fraction than 3DGS's full-image mean,
+        so they are scaled back to keep 3DGS's threshold (0.0002) meaningful."""
+        g = self.p["xyz"].grad
+        z = (self.p["xyz"] @ cam.R + cam.T)[:, 2].clamp_min(1e-6)
+        gx = (g @ cam.R[:, 0]) * z / cam.fx * (cam.W / 2)
+        gy = (g @ cam.R[:, 1]) * z / cam.fy * (cam.H / 2)
+        return torch.sqrt(gx * gx + gy * gy) * pixel_fraction
 
     # ----------------------------------------------------------- optimizer
     def setup_optimizer(self, lrs: dict):
@@ -241,19 +262,26 @@ class LocalFactorizedModel(nn.Module):
 
     @torch.no_grad()
     def densify_and_prune(self, frac, max_prims, scene_extent, percent_dense=0.01,
-                          min_opacity=0.005, max_world_scale=None):
+                          min_opacity=0.005, max_world_scale=None, grad_threshold=None,
+                          max_screen_size=None):
         """
-        3DGS-style adaptive density control, adapted to a primitive budget:
-        - candidates: primitives in the top `frac` by average positional gradient
-        - clone small candidates, split large ones (2 children, scales / 1.6)
-        - never exceed `max_prims` (the project's point: few primitives)
-        - prune low-opacity (and optionally oversized) primitives
-        Children copy the parent's attention networks.
+        3DGS adaptive density control (GaussianModel.densify_and_prune in 3DGS), with a primitive budget:
+        - candidates: average densification gradient >= grad_threshold (3DGS rule, used when
+          grad_threshold is given), else the top `frac` by average gradient (Nov-28 rule)
+        - clone small candidates (max scale <= percent_dense * extent), split large ones into 2 children
+          sampled inside the parent with scales / 1.6; children copy the parent's attention networks
+        - never exceed `max_prims`: if more candidates qualify than fit, the ones with the largest
+          gradient are taken (the budget is the project's experimental variable, not part of 3DGS)
+        - prune: opacity < min_opacity; and, when given, world size > max_world_scale or screen
+          half-size > max_screen_size pixels (3DGS: 0.1 * extent and 20 px, after the first reset)
         """
         avg = self.grad_accum / self.hit_count.clamp_min(1)
         avg[self.hit_count == 0] = 0
-        n_cand = int(frac * self.N)
         room = max_prims - self.N
+        if grad_threshold is not None:
+            n_cand = int((avg >= grad_threshold).sum())
+        else:
+            n_cand = int(frac * self.N)
         if n_cand > 0 and room > 0 and (avg > 0).any():
             n_cand = min(n_cand, room)
             cand = torch.zeros(self.N, dtype=torch.bool, device=self.device)
@@ -285,10 +313,12 @@ class LocalFactorizedModel(nn.Module):
                                                  device=self.device)])
             self._replace_params(cat)
             self._prune(keep)
-        # pruning
+        # pruning (max_radii was reset for new rows by _replace_params -> recomputed below)
         keep = (self.opacities().squeeze(-1) > min_opacity)
         if max_world_scale is not None:
             keep &= self.scales().max(-1).values < max_world_scale
+        if max_screen_size is not None and self.max_radii.numel() == self.N:
+            keep &= self.max_radii <= max_screen_size
         if keep.sum() < self.N and keep.any():
             self._prune(keep)
         self._reset_stats(self.N)

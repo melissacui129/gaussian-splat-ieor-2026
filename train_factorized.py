@@ -24,6 +24,7 @@ from gaussian_renderer.factorized_splat import Cam, render_block, render_image, 
 from utils.general_utils import get_expon_lr_func
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, ssim
+from utils.sh_utils import SH2RGB
 
 
 # ---------------------------------------------------------------- data
@@ -182,12 +183,26 @@ def main():
     ap.add_argument("--max_hits", type=int, default=64, help="max primitives composited per ray")
     ap.add_argument("--patch_tiles", type=int, default=4, help="training patch = N x N tiles of 16px")
     ap.add_argument("--lambda_dssim", type=float, default=0.2)
+    # Training recipe. Defaults follow the paper-era 3DGS code (arguments/__init__.py, train.py at 414b553)
+    # unless noted; the Nov-28 v2 recipe is: --densify_rule topfrac --densify_interval 250
+    # --densify_until 0.6 --init carve --opacity_lr 0.025 --opacity_reset_interval 0
+    ap.add_argument("--densify_rule", choices=["threshold", "topfrac"], default="threshold",
+                    help="threshold: 3DGS rule on the screen-space gradient; topfrac: Nov-28 rule")
+    ap.add_argument("--densify_grad_threshold", type=float, default=0.0002)
+    ap.add_argument("--densify_frac", type=float, default=0.05, help="topfrac rule only")
     ap.add_argument("--densify_from", type=int, default=500)
-    ap.add_argument("--densify_until", type=float, default=0.6, help="fraction of iterations")
-    ap.add_argument("--densify_interval", type=int, default=250)
-    ap.add_argument("--densify_frac", type=float, default=0.05)
+    ap.add_argument("--densify_until", type=float, default=0.5,
+                    help="fraction of iterations (3DGS: 15K of 30K)")
+    ap.add_argument("--densify_interval", type=int, default=100)
     ap.add_argument("--opacity_reset_interval", type=int, default=3000, help="0 disables")
-    ap.add_argument("--attn_lr", type=float, default=2e-3)
+    ap.add_argument("--max_screen_size", type=float, default=0,
+                    help="prune primitives larger than this many pixels (half-size) after the first "
+                         "opacity reset; 0 = off. 3DGS sets 20 but resets its screen-size statistic just "
+                         "before pruning, so in 3DGS this rule never fires; off reproduces that")
+    ap.add_argument("--init", choices=["random", "carve"], default="random",
+                    help="Blender scenes: random points in [-1.3, 1.3]^3 as 3DGS, or space carving")
+    ap.add_argument("--opacity_lr", type=float, default=0.05)
+    ap.add_argument("--attn_lr", type=float, default=2e-3, help="q/k networks (no 3DGS equivalent)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -209,7 +224,12 @@ def main():
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
-    if blender and train[0]["mask"] is not None:
+    if blender and args.init == "random":
+        # as 3DGS readNerfSyntheticInfo: uniform points in [-1.3, 1.3]^3, near-grey colour (SH ~ 0)
+        xyz = torch.rand(args.init_prims, 3) * 2.6 - 1.3
+        rgb = SH2RGB(torch.rand(args.init_prims, 3) / 255.0)
+        log(f"init: {xyz.shape[0]} random points (3DGS Blender init)")
+    elif blender and train[0]["mask"] is not None:
         xyz, rgb = carve_init(train, args.init_prims, device=dev)
         log(f"init: {xyz.shape[0]} points from space carving")
     else:
@@ -221,7 +241,7 @@ def main():
     model.init_from_points(xyz, rgb)
 
     xyz_lr = get_expon_lr_func(1.6e-4 * extent, 1.6e-6 * extent, max_steps=args.iterations)
-    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": 2.5e-2,
+    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
     model.setup_optimizer(lrs)
@@ -249,15 +269,29 @@ def main():
         loss = (1 - args.lambda_dssim) * l1_loss(pred, gtp) + args.lambda_dssim * (1 - ssim(pred, gtp))
         model.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        model.add_densification_stats(st["hit_prims"])
+        if it < densify_until:
+            if args.densify_rule == "threshold":
+                # 3DGS statistic: screen-space gradient, rescaled from our patch-mean loss to a full-image mean
+                frac = (img.shape[0] * img.shape[1]) / (c.W * c.H)
+                model.add_densification_stats(st["hit_prims"], model.screen_space_grad(c, frac), st["radii"])
+            else:
+                model.add_densification_stats(st["hit_prims"], radii=st["radii"])
         model.optimizer.step()
 
-        if args.densify_from <= it <= densify_until and it % args.densify_interval == 0:
+        # 3DGS schedule (train.py): densify every interval after densify_from, until densify_until;
+        # world-size (and optional screen-size) pruning only after the first opacity reset
+        if it < densify_until and it > args.densify_from and it % args.densify_interval == 0:
             n_before = model.N
-            big = 0.1 * extent if (args.opacity_reset_interval and it > args.opacity_reset_interval) else None
-            model.densify_and_prune(args.densify_frac, args.max_prims, extent, max_world_scale=big)
-            log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
-        if args.opacity_reset_interval and it % args.opacity_reset_interval == 0 and it <= densify_until:
+            late = bool(args.opacity_reset_interval) and it > args.opacity_reset_interval
+            model.densify_and_prune(args.densify_frac, args.max_prims, extent,
+                                    max_world_scale=0.1 * extent if late else None,
+                                    grad_threshold=args.densify_grad_threshold
+                                    if args.densify_rule == "threshold" else None,
+                                    max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None)
+            if it % 500 == 0 or model.N != n_before:
+                log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
+        if it < densify_until and args.opacity_reset_interval and (
+                it % args.opacity_reset_interval == 0 or (args.white_background and it == args.densify_from)):
             model.reset_opacity()
 
         ema = loss.item() if ema is None else 0.95 * ema + 0.05 * loss.item()
