@@ -216,6 +216,10 @@ def main():
                     help="floor on primitive scales, as a fraction of the scene extent (numerical stability "
                          "of very thin primitives; see LocalFactorizedModel.min_scale). 0 disables")
     ap.add_argument("--attn_lr", type=float, default=2e-3, help="q/k networks (no 3DGS equivalent)")
+    ap.add_argument("--color_uv", action="store_true",
+                    help="colour head: colour also varies across each primitive, SH + h(u,v) @ Wc "
+                         "(LocalFactorizedModel); tiles renderer only")
+    ap.add_argument("--color_lr", type=float, default=2.5e-3, help="colour head Wc (3DGS f_dc rate)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--checkpoint_every", type=int, default=500,
@@ -247,8 +251,10 @@ def main():
     bg = torch.tensor([1.0, 1, 1] if args.white_background else [0.0, 0, 0], device=dev)
     log(f"train views {len(train)}, test views {len(test)}, {train[0]['cam'].W}x{train[0]['cam'].H}, extent {extent:.3f}")
 
+    if args.color_uv and (args.renderer != "tiles" or args.attention != "exact"):
+        raise SystemExit("--color_uv needs --renderer tiles and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
-                                 args.attention, args.rf_features, dev)
+                                 args.attention, args.rf_features, dev, color_uv=args.color_uv)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -271,6 +277,7 @@ def main():
     lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
+    lrs["cw"] = args.color_lr
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -388,7 +395,8 @@ def main():
     res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits,
                    renderer=args.renderer, precision=args.kernel_precision)
     n_params = model.num_params()
-    res.update(method=f"Factorized v2 ({args.attention})", backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
+    res.update(method=f"Factorized v2 ({args.attention}{', colour head' if args.color_uv else ''})",
+               init=args.init, init_prims=args.init_prims, max_prims=args.max_prims, seed=args.seed, backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
                primitives=model.N, trainable_parameters=n_params,
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,

@@ -165,7 +165,7 @@ Same settings as section 5, budget 32K (`results/2026-12-04_lego_melissa_setting
 
 ## 8. Dec 4: equal-primitive-count comparison, everything on the laptop
 Paper-era 3DGS (414b553) built and run on the laptop (`docs/local_kerbl_build.md`,
-`scripts/run_kerbl_lego_local.sh`), same settings as Melissa's baseline. The uncapped run reproduces her
+`scripts/run_kerbl_local.sh`), same settings as Melissa's baseline. The uncapped run reproduces her
 numbers exactly (34.01 / 0.984 / 0.015), so the local build is trustworthy. 3DGS capped at 8K / 32K uses
 `scripts/kerbl_capped.py` (same capping rule as ours). Comparison notebook: `testing/compare_lego_local.ipynb`;
 results in `results/2026-12-04_lego_melissa_settings/kerbl_{full,8k,32k}/`.

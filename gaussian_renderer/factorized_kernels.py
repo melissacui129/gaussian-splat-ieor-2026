@@ -38,8 +38,10 @@ except ImportError:          # the PyTorch reference still works without Triton
 # --------------------------------------------------------------------------------------------
 # Reference implementation (the specification)
 # --------------------------------------------------------------------------------------------
-def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior):
-    """Same math as LocalFactorizedModel.density (exact attention) + the sum over samples."""
+def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior, cw=None):
+    """Same math as LocalFactorizedModel.density (exact attention) + the sum over samples.
+    With cw (N,H,3) (colour head, see LocalFactorizedModel) also returns the density-weighted mean colour
+    offset along each segment, sum_s sigma_s h_s @ cw / sum_s sigma_s (0 where the density is 0)."""
     K = kg.shape[1]
     local = torch.bmm(x - mu[prim][:, None, :], R[prim])                        # (F1) (P,S,3)
     sp = s[prim]
@@ -56,7 +58,13 @@ def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior):
     cell = (2.0 / (K - 1)) * 3.0 * sp[:, 2:3]
     inside = (hat.abs() <= 1).all(-1)
     sigma = rho[prim][:, None] * g * (p / cell) * inside                         # (F7)
-    return sigma.sum(-1) * dt                                                    # (F8)
+    tau = sigma.sum(-1) * dt                                                     # (F8)
+    if cw is None:
+        return tau
+    dc = torch.bmm(h, cw[prim])                                                  # (P,S,3)
+    den = sigma.sum(-1, keepdim=True)
+    cbar = (sigma[..., None] * dc).sum(1) / torch.where(den > 0, den, torch.ones_like(den))
+    return tau, cbar
 
 
 # --------------------------------------------------------------------------------------------

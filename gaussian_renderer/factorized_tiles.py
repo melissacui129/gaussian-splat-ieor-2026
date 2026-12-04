@@ -62,6 +62,8 @@ def prepare(model, cam):
     # Triton kernels: q-network output layer folded into the k-grid (see the comment above the kernels)
     prim["A"] = torch.bmm(model.p["qw2"], kg.transpose(1, 2)).contiguous()                # (N,H,K)
     prim["c"] = (torch.bmm(model.p["qb2"][:, None, :], kg.transpose(1, 2)).squeeze(1) + _prior(prim)).contiguous()
+    if getattr(model, "color_uv", False):
+        prim["cw"] = model.p["cw"]                       # (N,H,3) colour head on the q-network's hidden layer
     with torch.no_grad():
         ntx, nty = math.ceil(cam.W / TILE), math.ceil(cam.H / TILE)
         vis, tx0, tx1, ty0, ty1, radius = _tile_rects(model, cam)
@@ -132,11 +134,15 @@ def render_tiles_torch(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, j
             dt = (t1 - t0) / samples
         pp, ll = hit.nonzero(as_tuple=True)
         tau = torch.zeros(NPIX, L, device=dev)
+        pcol = prim["color"][ids][None].expand(NPIX, L, 3)            # per-pair colour
         if pp.numel():
-            tau_hit = optical_depth_torch(ids[ll], x[pp, ll], dt[pp, ll], prim["mu"], prim["R"].view(-1, 3, 3),
-                                          prim["s"], prim["rho"], prim["w1"], prim["b1"], prim["w2"],
-                                          prim["b2"], prim["kg"], _prior(prim))
+            res = optical_depth_torch(ids[ll], x[pp, ll], dt[pp, ll], prim["mu"], prim["R"].view(-1, 3, 3),
+                                      prim["s"], prim["rho"], prim["w1"], prim["b1"], prim["w2"],
+                                      prim["b2"], prim["kg"], _prior(prim), prim.get("cw"))
+            tau_hit = res[0] if "cw" in prim else res
             tau = tau.index_put((pp, ll), tau_hit)
+            if "cw" in prim:                                              # + colour-head mean
+                pcol = pcol + torch.zeros(NPIX, L, 3, device=dev).index_put((pp, ll), res[1])
         alpha = (1 - torch.exp(-tau)).clamp(max=ALPHA_MAX)
         alpha = torch.where(hit & (alpha >= ALPHA_MIN), alpha, torch.zeros_like(alpha))
         with torch.no_grad():                                          # 3DGS stopping rule
@@ -146,7 +152,7 @@ def render_tiles_torch(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, j
             use = torch.arange(L, device=dev)[None] < first[:, None]
         a_used = alpha * use
         T = torch.cumprod(torch.cat([torch.ones(NPIX, 1, device=dev), 1 - a_used], 1), 1)
-        col = (T[:, :-1, None] * a_used[..., None] * prim["color"][ids][None]).sum(1) + T[:, -1:] * bg
+        col = (T[:, :-1, None] * a_used[..., None] * pcol).sum(1) + T[:, -1:] * bg
         rows.append((px, py, col))
     img = torch.zeros(nty * TILE, ntx * TILE, 3, device=dev)
     for px, py, col in rows:
@@ -254,12 +260,13 @@ if HAVE_TRITON:
         return inside, g, h, P, a, sel0, sel1, P0, P1, p, cell, sigma
 
     @triton.jit
-    def _tile_fwd_kernel(ranges_ptr, tprims_ptr, out_ptr, tfin_ptr, last_ptr, abuf_ptr,
-                         mu_ptr, R_ptr, s_ptr, rho_ptr, w1_ptr, b1_ptr, A_ptr, c_ptr, col_ptr,
+    def _tile_fwd_kernel(ranges_ptr, tprims_ptr, out_ptr, tfin_ptr, last_ptr, abuf_ptr, cbuf_ptr,
+                         mu_ptr, R_ptr, s_ptr, rho_ptr, w1_ptr, b1_ptr, A_ptr, c_ptr, col_ptr, cw_ptr,
                          cx, cy, cz, C00, C01, C02, C10, C11, C12, C20, C21, C22, fx, fy, W, Hh, ntx,
                          bg0, bg1, bg2, jitter, amin, amax, tmin,
                          S: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
-                         TILE_: tl.constexpr, PREC: tl.constexpr, PB: tl.constexpr, STORE_ALPHA: tl.constexpr):
+                         TILE_: tl.constexpr, PREC: tl.constexpr, PB: tl.constexpr, STORE_ALPHA: tl.constexpr,
+                         COLOR_UV: tl.constexpr):
         # each program handles PB of the tile's TILE_*TILE_ pixels (pixels are independent), so the
         # per-program working set fits in on-chip memory
         NSUB: tl.constexpr = (TILE_ * TILE_) // PB
@@ -287,8 +294,16 @@ if HAVE_TRITON:
                                                                 s0, s1, s2)
                 hit = (t1 > t0) & ~done
                 tau = tl.zeros((PB,), tl.float32)
+                # colour head: density-weighted mean of h(u,v) @ Wc along the segment (0 when off)
+                den = tl.zeros((PB,), tl.float32)
+                n0 = tl.zeros((PB,), tl.float32); n1 = tl.zeros((PB,), tl.float32); n2 = tl.zeros((PB,), tl.float32)
                 if tl.sum(hit.to(tl.int32)) > 0:
                     dt = (t1 - t0) / S
+                    if COLOR_UV:
+                        hh_ = tl.arange(0, H)
+                        wc0 = tl.load(cw_ptr + pid * H * 3 + hh_ * 3 + 0)
+                        wc1 = tl.load(cw_ptr + pid * H * 3 + hh_ * 3 + 1)
+                        wc2 = tl.load(cw_ptr + pid * H * 3 + hh_ * 3 + 2)
                     for si in tl.static_range(S):
                         t = t0 + (t1 - t0) * ((si + 0.5 + jitter) / S)
                         hu = (ol0 + t * dl0) / (3.0 * s0)
@@ -297,6 +312,14 @@ if HAVE_TRITON:
                         (inside, g, h, P, a, sel0, sel1, P0, P1, p, cell, sigma) = _sample_sigma(
                             hu, hv, hw, hit, s2, rho, w1u, w1v, b1, A, cb, K, PREC)
                         tau += sigma * dt
+                        if COLOR_UV:
+                            den += sigma
+                            n0 += sigma * tl.sum(h * wc0[None, :], 1)
+                            n1 += sigma * tl.sum(h * wc1[None, :], 1)
+                            n2 += sigma * tl.sum(h * wc2[None, :], 1)
+                cb0 = tl.where(den > 0.0, n0 / den, 0.0)
+                cb1 = tl.where(den > 0.0, n1 / den, 0.0)
+                cb2 = tl.where(den > 0.0, n2 / den, 0.0)
                 alpha = tl.minimum(1.0 - tl.exp(-tau), amax)
                 alpha = tl.where(hit & (alpha >= amin), alpha, 0.0)
                 test_T = T * (1.0 - alpha)
@@ -308,7 +331,12 @@ if HAVE_TRITON:
                     # alpha of every composited (entry, pixel) pair, 0 where not composited: the input of
                     # the backward (pairs with alpha = 0 get no gradient)
                     tl.store(abuf_ptr + i * (TILE_ * TILE_) + pix, tl.where(use, alpha, 0.0), mask=valid)
-                acc0 += w * c0; acc1 += w * c1; acc2 += w * c2
+                    if COLOR_UV:
+                        cbo = cbuf_ptr + (i * (TILE_ * TILE_) + pix) * 3
+                        tl.store(cbo + 0, tl.where(use, cb0, 0.0), mask=valid)
+                        tl.store(cbo + 1, tl.where(use, cb1, 0.0), mask=valid)
+                        tl.store(cbo + 2, tl.where(use, cb2, 0.0), mask=valid)
+                acc0 += w * (c0 + cb0); acc1 += w * (c1 + cb1); acc2 += w * (c2 + cb2)
                 T = tl.where(use, test_T, T)
                 last = tl.where(~done, (i - start + 1).to(tl.int32), last)
         off = py * W + px
@@ -331,8 +359,9 @@ if HAVE_TRITON:
     # 5-6x slower, see docs/kernels.md section 8.)
 
     @triton.jit
-    def _tile_dtau_kernel(ranges_ptr, tprims_ptr, gout_ptr, tfin_ptr, last_ptr, abuf_ptr, col_ptr, gcol_ptr,
-                          W, Hh, ntx, bg0, bg1, bg2, amax, TILE_: tl.constexpr, PB: tl.constexpr):
+    def _tile_dtau_kernel(ranges_ptr, tprims_ptr, gout_ptr, tfin_ptr, last_ptr, abuf_ptr, cbuf_ptr, col_ptr, gcol_ptr,
+                          W, Hh, ntx, bg0, bg1, bg2, amax, TILE_: tl.constexpr, PB: tl.constexpr,
+                          COLOR_UV: tl.constexpr):
         NSUB: tl.constexpr = (TILE_ * TILE_) // PB
         tile = tl.program_id(0) // NSUB
         pix = (tl.program_id(0) % NSUB) * PB + tl.arange(0, PB)
@@ -360,6 +389,11 @@ if HAVE_TRITON:
             if tl.sum(used.to(tl.int32)) > 0:
                 pid = tl.load(tprims_ptr + i)
                 c0 = tl.load(col_ptr + pid * 3 + 0); c1 = tl.load(col_ptr + pid * 3 + 1); c2 = tl.load(col_ptr + pid * 3 + 2)
+                if COLOR_UV:                     # per-pair colour = SH colour + colour-head mean
+                    cbo = cbuf_ptr + (i * (TILE_ * TILE_) + pix) * 3
+                    c0 = c0 + tl.load(cbo + 0, mask=valid, other=0.0)
+                    c1 = c1 + tl.load(cbo + 1, mask=valid, other=0.0)
+                    c2 = c2 + tl.load(cbo + 2, mask=valid, other=0.0)
                 # 3DGS: recover each layer's transmittance from the final one, accumulate the colour behind
                 T = tl.where(used, T / (1.0 - alpha), T)
                 ar0 = tl.where(used, la * lc0 + (1.0 - la) * ar0, ar0)
@@ -371,6 +405,10 @@ if HAVE_TRITON:
                 tl.atomic_add(gcol_ptr + pid * 3 + 0, tl.sum(wcol * g0))
                 tl.atomic_add(gcol_ptr + pid * 3 + 1, tl.sum(wcol * g1))
                 tl.atomic_add(gcol_ptr + pid * 3 + 2, tl.sum(wcol * g2))
+                if COLOR_UV:                     # dL/d(pair colour), in place, for _prim_grad_kernel
+                    tl.store(cbo + 0, wcol * g0, mask=valid)
+                    tl.store(cbo + 1, wcol * g1, mask=valid)
+                    tl.store(cbo + 2, wcol * g2, mask=valid)
                 la = tl.where(used, alpha, la)
                 lc0 = tl.where(used, c0, lc0); lc1 = tl.where(used, c1, lc1); lc2 = tl.where(used, c2, lc2)
                 # alpha = min(amax, 1 - exp(-tau)): d alpha / d tau = 1 - alpha below the clamp, else 0
@@ -378,11 +416,12 @@ if HAVE_TRITON:
 
     @triton.jit
     def _prim_grad_kernel(chunk_prim_ptr, chunk_start_ptr, chunk_end_ptr, pair_tile_ptr, pair_pix_ptr, pair_dtau_ptr,
-                          mu_ptr, R_ptr, s_ptr, rho_ptr, w1_ptr, b1_ptr, A_ptr, c_ptr, col_ptr,
-                          gmu_ptr, gR_ptr, gs_ptr, grho_ptr, gw1_ptr, gb1_ptr, gA_ptr, gc_ptr,
+                          pair_gc_ptr,
+                          mu_ptr, R_ptr, s_ptr, rho_ptr, w1_ptr, b1_ptr, A_ptr, c_ptr, col_ptr, cw_ptr,
+                          gmu_ptr, gR_ptr, gs_ptr, grho_ptr, gw1_ptr, gb1_ptr, gA_ptr, gc_ptr, gcw_ptr,
                           cx, cy, cz, C00, C01, C02, C10, C11, C12, C20, C21, C22, fx, fy, W, Hh, ntx, jitter,
                           S: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
-                          TILE_: tl.constexpr, PREC: tl.constexpr, BP: tl.constexpr):
+                          TILE_: tl.constexpr, PREC: tl.constexpr, BP: tl.constexpr, COLOR_UV: tl.constexpr):
         ch = tl.program_id(0)
         pid = tl.load(chunk_prim_ptr + ch)
         a_ = tl.load(chunk_start_ptr + ch)
@@ -400,6 +439,11 @@ if HAVE_TRITON:
         a_w1u = tl.zeros((H,), tl.float32); a_w1v = tl.zeros((H,), tl.float32)
         a_b1 = tl.zeros((H,), tl.float32)
         a_A = tl.zeros((H, K), tl.float32); a_c = tl.zeros((K,), tl.float32)
+        a_wc0 = tl.zeros((H,), tl.float32); a_wc1 = tl.zeros((H,), tl.float32); a_wc2 = tl.zeros((H,), tl.float32)
+        if COLOR_UV:
+            wc0 = tl.load(cw_ptr + pid * H * 3 + hh * 3 + 0)
+            wc1 = tl.load(cw_ptr + pid * H * 3 + hh * 3 + 1)
+            wc2 = tl.load(cw_ptr + pid * H * 3 + hh * 3 + 2)
         for blk in range(a_, b_, BP):
             r = blk + tl.arange(0, BP)
             rv = r < b_
@@ -414,6 +458,24 @@ if HAVE_TRITON:
                                                             s0, s1, s2)
             used = rv & (t1 > t0)
             dt = (t1 - t0) / S
+            gc0 = tl.zeros((BP,), tl.float32); gc1 = gc0; gc2 = gc0
+            den = tl.zeros((BP,), tl.float32); cm0 = den; cm1 = den; cm2 = den
+            if COLOR_UV:
+                # dL/d(pair colour), and a first pass for the colour mean cbar = sum sigma dc / sum sigma
+                gc0 = tl.load(pair_gc_ptr + r * 3 + 0, mask=rv, other=0.0)
+                gc1 = tl.load(pair_gc_ptr + r * 3 + 1, mask=rv, other=0.0)
+                gc2 = tl.load(pair_gc_ptr + r * 3 + 2, mask=rv, other=0.0)
+                for si in tl.static_range(S):
+                    t = t0 + (t1 - t0) * ((si + 0.5 + jitter) / S)
+                    (inside, g, h, P, a, sel0, sel1, P0, P1, p, cell, sigma) = _sample_sigma(
+                        (ol0 + t * dl0) / (3.0 * s0), (ol1 + t * dl1) / (3.0 * s1), (ol2 + t * dl2) / (3.0 * s2),
+                        used, s2, rho, w1u, w1v, b1, A, cb, K, PREC)
+                    den += sigma
+                    cm0 += sigma * tl.sum(h * wc0[None, :], 1)
+                    cm1 += sigma * tl.sum(h * wc1[None, :], 1)
+                    cm2 += sigma * tl.sum(h * wc2[None, :], 1)
+                den = tl.where(den > 0.0, den, 1.0)
+                cm0 = cm0 / den; cm1 = cm1 / den; cm2 = cm2 / den
             for si in tl.static_range(S):
                 t = t0 + (t1 - t0) * ((si + 0.5 + jitter) / S)
                 hu = (ol0 + t * dl0) / (3.0 * s0)
@@ -421,8 +483,19 @@ if HAVE_TRITON:
                 hw = (ol2 + t * dl2) / (3.0 * s2)
                 (inside, g, h, P, a, sel0, sel1, P0, P1, p, cell, sigma) = _sample_sigma(
                     hu, hv, hw, used, s2, rho, w1u, w1v, b1, A, cb, K, PREC)
-                # B7-B6: sigma = rho g p / cell
-                gsig = tl.where(inside, dtau * dt, 0.0)
+                # B7-B6: sigma = rho g p / cell; sigma enters tau and (colour head) the weights sigma / den
+                gsig = dtau * dt
+                gh_c = tl.zeros((BP, H), tl.float32)
+                if COLOR_UV:
+                    dc0 = tl.sum(h * wc0[None, :], 1); dc1 = tl.sum(h * wc1[None, :], 1); dc2 = tl.sum(h * wc2[None, :], 1)
+                    gsig += (gc0 * (dc0 - cm0) + gc1 * (dc1 - cm1) + gc2 * (dc2 - cm2)) / den
+                    wgt = sigma / den
+                    gd0 = wgt * gc0; gd1 = wgt * gc1; gd2 = wgt * gc2         # dL/d(dc_s)
+                    a_wc0 += tl.sum(h * gd0[:, None], 0)
+                    a_wc1 += tl.sum(h * gd1[:, None], 0)
+                    a_wc2 += tl.sum(h * gd2[:, None], 0)
+                    gh_c = gd0[:, None] * wc0[None, :] + gd1[:, None] * wc1[None, :] + gd2[:, None] * wc2[None, :]
+                gsig = tl.where(inside, gsig, 0.0)
                 a_rho += tl.sum(gsig * g * p / cell)
                 gg = gsig * rho * p / cell
                 gp = gsig * rho * g / cell
@@ -434,7 +507,7 @@ if HAVE_TRITON:
                 # B3-B2: logits = h A + c, h = tanh(W1 (u, v) + b1)
                 a_A += tl.dot(tl.trans(h), gl, input_precision=PREC)
                 a_c += tl.sum(gl, 0)
-                gh = tl.dot(gl, At, input_precision=PREC)
+                gh = tl.dot(gl, At, input_precision=PREC) + gh_c
                 gz = gh * (1.0 - h * h)
                 a_w1u += tl.sum(gz * hu[:, None], 0)
                 a_w1v += tl.sum(gz * hv[:, None], 0)
@@ -469,6 +542,10 @@ if HAVE_TRITON:
         tl.atomic_add(gb1_ptr + pid * H + hh, a_b1)
         tl.atomic_add(gA_ptr + pid * H * K + hh[:, None] * K + kk[None, :], a_A)
         tl.atomic_add(gc_ptr + pid * K + kk, a_c)
+        if COLOR_UV:
+            tl.atomic_add(gcw_ptr + pid * H * 3 + hh * 3 + 0, a_wc0)
+            tl.atomic_add(gcw_ptr + pid * H * 3 + hh * 3 + 1, a_wc1)
+            tl.atomic_add(gcw_ptr + pid * H * 3 + hh * 3 + 2, a_wc2)
 
 
 PB_DTAU = 64                # pixels per program of _tile_dtau_kernel
@@ -476,9 +553,13 @@ BP_PAIRS = 32               # pairs per inner block of _prim_grad_kernel
 CHUNK = 512                 # max pairs per _prim_grad_kernel program (bounds the work of one program)
 
 
-def _compact_pairs(dtau_buf, tile_prims, ranges):
-    """Pairs (tile entry, pixel) with dL/dtau != 0, sorted by primitive, cut into chunks of <= CHUNK."""
-    nz = (dtau_buf != 0).nonzero().squeeze(1)
+def _compact_pairs(dtau_buf, tile_prims, ranges, gc_buf=None):
+    """Pairs (tile entry, pixel) with a gradient (dL/dtau != 0, or dL/dcolour != 0 with the colour head),
+    sorted by primitive, cut into chunks of <= CHUNK."""
+    keep = dtau_buf != 0
+    if gc_buf is not None:
+        keep |= (gc_buf.view(-1, 3) != 0).any(1)
+    nz = keep.nonzero().squeeze(1)
     entry = nz // NPIX
     prim = tile_prims[entry]
     order = torch.argsort(prim, stable=True)
@@ -492,11 +573,12 @@ def _compact_pairs(dtau_buf, tile_prims, ranges):
     k = torch.arange(int(nch.sum()), device=nz.device) - torch.repeat_interleave(torch.cumsum(nch, 0) - nch, nch)
     chunk_start = run_start.repeat_interleave(nch) + k * CHUNK
     chunk_end = torch.minimum(chunk_start + CHUNK, (run_start + cnt).repeat_interleave(nch))
+    pair_gc = gc_buf.view(-1, 3)[nz].contiguous() if gc_buf is not None else pair_dtau
     return (uprim.repeat_interleave(nch).contiguous(), chunk_start.contiguous(), chunk_end.contiguous(),
-            pair_tile, pair_pix, pair_dtau)
+            pair_tile, pair_pix, pair_dtau, pair_gc)
 
 
-PARAM_NAMES = ("mu", "R", "s", "rho", "w1", "b1", "A", "c", "color")
+PARAM_NAMES = ("mu", "R", "s", "rho", "w1", "b1", "A", "c", "color", "cw")
 
 
 class _RenderTiles(torch.autograd.Function):
@@ -513,32 +595,37 @@ class _RenderTiles(torch.autograd.Function):
         rules = (float(ALPHA_MIN), float(ALPHA_MAX), float(T_MIN))
         # every composited pair's alpha (entries x 256 floats) for the backward; not stored when no
         # gradient will be taken (want_grad: autograd enabled and some parameter requires grad)
+        color_uv = p[9].dim() == 3
         abuf = torch.zeros(int(ranges[-1]) * NPIX if want_grad else 1, device=bg.device)
-        _tile_fwd_kernel[(ntx * nty * (NPIX // PB_FWD),)](ranges, tile_prims, out, tfin, last, abuf, *p, *cargs,
-                                                         *bgl, float(jitter), *rules, S=samples, H=H, K=K,
+        # colour-head mean per composited pair (entries x 256 x 3), then its gradient (in place)
+        cbuf = torch.zeros(int(ranges[-1]) * NPIX * 3 if (want_grad and color_uv) else 1, device=bg.device)
+        _tile_fwd_kernel[(ntx * nty * (NPIX // PB_FWD),)](ranges, tile_prims, out, tfin, last, abuf, cbuf, *p,
+                                                         *cargs, *bgl, float(jitter), *rules, S=samples, H=H, K=K,
                                                          TILE_=TILE, PREC=precision, PB=PB_FWD,
-                                                         STORE_ALPHA=want_grad, num_warps=4)
-        ctx.save_for_backward(tile_prims, ranges, tfin, last, abuf, *p)
-        ctx.meta = (cargs, bgl, float(jitter), rules, samples, precision, H, K, ntx * nty)
+                                                         STORE_ALPHA=want_grad, COLOR_UV=color_uv, num_warps=4)
+        ctx.save_for_backward(tile_prims, ranges, tfin, last, abuf, cbuf, *p)
+        ctx.meta = (cargs, bgl, float(jitter), rules, samples, precision, H, K, ntx * nty, color_uv)
         return out
 
     @staticmethod
     def backward(ctx, gout):
-        tile_prims, ranges, tfin, last, abuf, *p = ctx.saved_tensors
-        cargs, bgl, jitter, rules, samples, precision, H, K, ntiles = ctx.meta
+        tile_prims, ranges, tfin, last, abuf, cbuf, *p = ctx.saved_tensors
+        cargs, bgl, jitter, rules, samples, precision, H, K, ntiles, color_uv = ctx.meta
         W, Hh, ntx = cargs[14], cargs[15], cargs[16]
         grads = [torch.zeros_like(t) for t in p]
         gout = gout.contiguous().float()
         # 1. dL/dtau per composited pair (in place in abuf) and the colour gradients
-        _tile_dtau_kernel[(ntiles * (NPIX // PB_DTAU),)](ranges, tile_prims, gout, tfin, last, abuf, p[8], grads[8],
-                                                       W, Hh, ntx, *bgl, rules[1], TILE_=TILE, PB=PB_DTAU,
-                                                       num_warps=2)
+        _tile_dtau_kernel[(ntiles * (NPIX // PB_DTAU),)](ranges, tile_prims, gout, tfin, last, abuf, cbuf, p[8],
+                                                       grads[8], W, Hh, ntx, *bgl, rules[1], TILE_=TILE, PB=PB_DTAU,
+                                                       COLOR_UV=color_uv, num_warps=2)
         # 2. compaction; 3. per-primitive gradients of geometry, opacity and network parameters
-        chunk_prim, chunk_start, chunk_end, pair_tile, pair_pix, pair_dtau = _compact_pairs(abuf, tile_prims, ranges)
+        (chunk_prim, chunk_start, chunk_end, pair_tile, pair_pix, pair_dtau,
+         pair_gc) = _compact_pairs(abuf, tile_prims, ranges, cbuf if color_uv else None)
         if chunk_prim.numel():
             _prim_grad_kernel[(chunk_prim.numel(),)](chunk_prim, chunk_start, chunk_end, pair_tile, pair_pix, pair_dtau,
-                                                     *p, *grads[:8], *cargs, jitter, S=samples, H=H, K=K,
-                                                     TILE_=TILE, PREC=precision, BP=BP_PAIRS, num_warps=4)
+                                                     pair_gc, *p, *grads[:8], grads[9], *cargs, jitter, S=samples,
+                                                     H=H, K=K, TILE_=TILE, PREC=precision, BP=BP_PAIRS,
+                                                     COLOR_UV=color_uv, num_warps=4)
         return (None,) * 8 + tuple(grads)
 
 
@@ -551,9 +638,10 @@ def render_tiles_triton(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, 
     ntx, nty = tiles_xy
     c = cam.center.tolist()
     cam_args = (c[0], c[1], c[2], cam.R, float(cam.fx), float(cam.fy), cam.W, cam.H, ntx, nty)
-    want_grad = torch.is_grad_enabled() and any(prim[k].requires_grad for k in PARAM_NAMES)
-    return _RenderTiles.apply(tile_prims, ranges, cam_args, bg, samples, jitter, precision, want_grad,
-                              *(prim[k] for k in PARAM_NAMES))
+    params = [prim[k] for k in PARAM_NAMES[:-1]]
+    params.append(prim["cw"] if "cw" in prim else torch.zeros(1, device=bg.device))   # no colour head: dummy
+    want_grad = torch.is_grad_enabled() and any(t.requires_grad for t in params)
+    return _RenderTiles.apply(tile_prims, ranges, cam_args, bg, samples, jitter, precision, want_grad, *params)
 
 
 def render_full(model, cam, bg, samples=8, jitter=0.0, backend="triton", precision="ieee"):

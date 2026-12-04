@@ -21,10 +21,10 @@ from gaussian_renderer.factorized_tiles import prepare, render_tiles_torch, rend
 from scene.factorized_local import LocalFactorizedModel  # noqa: E402
 
 
-def random_scene(N=300, seed=0):
+def random_scene(N=300, seed=0, color_uv=False):
     torch.manual_seed(seed)          # the attention networks are initialised from the global RNG
     g = torch.Generator().manual_seed(seed)
-    m = LocalFactorizedModel(device="cuda")
+    m = LocalFactorizedModel(device="cuda", color_uv=color_uv)
     m.init_from_points(torch.rand(N, 3, generator=g) * 1.6 - 0.8, torch.rand(N, 3, generator=g))
     with torch.no_grad():
         m.p["rotation"].copy_(torch.randn(N, 4, generator=g))
@@ -33,6 +33,8 @@ def random_scene(N=300, seed=0):
         m.p["f_rest"].copy_(torch.randn(*m.p["f_rest"].shape, generator=g) * 0.1)
         for n in ("qw2", "kw2"):
             m.p[n].copy_(torch.randn(*m.p[n].shape, generator=g) * 0.5)
+        if color_uv:                 # a colour head that actually varies across each primitive
+            m.p["cw"].copy_(torch.randn(*m.p["cw"].shape, generator=g) * 0.3)
     m.active_sh_degree = 3
     # camera at distance 4 looking at the origin (Blender-like), COLMAP convention
     import numpy as np
@@ -101,6 +103,10 @@ if __name__ == "__main__":
         compare(m, cam, f"random scene {seed}, 3DGS rules")
     m, cam = random_scene(seed=0)
     compare(m, cam, "random scene 0, jitter 0.3, strict", jitter=0.3, rules=False)
+    for seed in (0, 3):              # colour head (colour varies across each primitive)
+        m, cam = random_scene(seed=seed, color_uv=True)
+        compare(m, cam, f"random scene {seed}, colour head, strict", rules=False)
+        compare(m, cam, f"random scene {seed}, colour head, 3DGS rules")
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         m, cam = trained_scene(sys.argv[1])
         # Only with the 3DGS rules: without the early stop, transmittance through an opaque trained scene

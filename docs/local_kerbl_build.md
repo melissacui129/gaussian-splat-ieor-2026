@@ -37,7 +37,7 @@ python -m pip install --no-deps --target <ext>\pillow-10.4.0 Pillow==10.4.0
 | `train.py` crashes: `PermissionError [WinError 10013]` binding port 6009 (viewer socket) | `--port 0` (OS picks a free port); the viewer is not used and does not affect training |
 
 ## Run
-`scripts/run_kerbl_lego_local.sh` (uncapped, capped 8K, capped 32K, each followed by the repo's `render.py`
+`scripts/run_kerbl_local.sh` (uncapped, capped 8K, capped 32K, each followed by the repo's `render.py`
 and `metrics.py`), then `scripts/kerbl_stats.py` for Gaussian count, parameters and render time (measured
 like our `evaluate()`). Comparison: `testing/compare_lego_local.ipynb`.
 

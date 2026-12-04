@@ -22,7 +22,10 @@ and makes every primitive start out as an ordinary 3D Gaussian; the attention le
 to bend / layer it.
 
 Colour: spherical harmonics (degree up to 3), evaluated per primitive at the viewing
-direction, exactly as in 3DGS.
+direction, exactly as in 3DGS. Optional (color_uv=True, 2026-12-04): a colour that also varies across
+the primitive's footprint, c_i(u, v) = SH_i(view) + h_i(u, v) @ Wc_i, where h_i is the hidden layer the
+q-network already computes and Wc_i ("cw", H x 3) starts at zero. A ray's colour inside a primitive is
+the density-weighted mean along its segment. Only the stage-2 tile renderer supports it.
 """
 import math
 import torch
@@ -30,7 +33,7 @@ import torch.nn as nn
 from utils.sh_utils import RGB2SH
 
 PER_PRIM = ["xyz", "rotation", "scaling", "opacity", "f_dc", "f_rest",
-            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]
+            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]      # + "cw" when color_uv
 
 
 def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
@@ -46,8 +49,9 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
-                 attention="exact", num_features=32, device="cuda"):
+                 attention="exact", num_features=32, device="cuda", color_uv=False):
         super().__init__()
+        self.color_uv = color_uv
         assert attention in ("exact", "performer")
         self.max_sh_degree = sh_degree
         self.active_sh_degree = 0
@@ -111,6 +115,8 @@ class LocalFactorizedModel(nn.Module):
             "kw2": torch.randn(N, H, D, device=dev) / math.sqrt(H),
             "kb2": torch.zeros(N, D, device=dev),
         }
+        if self.color_uv:
+            init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
         self._reset_stats(N)
 
@@ -244,7 +250,7 @@ class LocalFactorizedModel(nn.Module):
 
     # ----------------------------------------------------------- optimizer
     def setup_optimizer(self, lrs: dict):
-        groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in PER_PRIM]
+        groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in self.p]
         self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
 
     def _replace_params(self, new: dict, keep_mask=None):
@@ -298,7 +304,7 @@ class LocalFactorizedModel(nn.Module):
             clone, split = cand & ~big, cand & big
             new = {}
             # clones: exact copies
-            for n in PER_PRIM:
+            for n in self.p:
                 new[n] = [self.p[n].detach(), self.p[n].detach()[clone]]
             # splits: two children sampled inside the parent, parent removed below
             if split.any():
@@ -307,7 +313,7 @@ class LocalFactorizedModel(nn.Module):
                 R = self.rotmats()[si]
                 for _ in range(2):
                     off = torch.bmm(R, (torch.randn_like(s) * s)[..., None]).squeeze(-1)
-                    for n in PER_PRIM:
+                    for n in self.p:
                         v = self.p[n].detach()[si]
                         if n == "xyz":
                             v = v + off
@@ -332,7 +338,7 @@ class LocalFactorizedModel(nn.Module):
 
     @torch.no_grad()
     def _prune(self, keep):
-        self._replace_params({n: self.p[n].detach()[keep] for n in PER_PRIM}, keep_mask=keep)
+        self._replace_params({n: self.p[n].detach()[keep] for n in self.p}, keep_mask=keep)
 
     @torch.no_grad()
     def reset_opacity(self, value=0.01):
@@ -354,7 +360,7 @@ class LocalFactorizedModel(nn.Module):
                 "active_sh_degree": self.active_sh_degree,
                 "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
-                               num_z_bins=self.K, attention=self.attention),
+                               num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv),
                 "omega": getattr(self, "omega", None)}
 
     @classmethod
