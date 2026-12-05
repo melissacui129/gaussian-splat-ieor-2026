@@ -20,7 +20,7 @@ import torch
 import gaussian_renderer.factorized_tiles as ft     # blending-rule constants read at call time (tests change them)
 from gaussian_renderer.factorized_tiles import PARAM_NAMES, _compact_pairs
 
-_EXT = None
+_EXT = {}                                      # (H, K) -> extension built for that network size
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda", "factorized_tiles.cu")
 _DECL = """
 #include <torch/extension.h>
@@ -61,44 +61,47 @@ def _windows_env():
     os.environ.setdefault("DISTUTILS_USE_SDK", "1")
 
 
-def _ext():
-    global _EXT
-    if _EXT is None:
+def _ext(H=16, K=32):
+    if (H, K) not in _EXT:
+        if H % 4 or K % 4:
+            raise ValueError(f"CUDA backend needs hidden width and depth bins divisible by 4 (got {H}, {K})")
         from torch.utils.cpp_extension import load_inline
         if sys.platform == "win32":
             _windows_env()
         major, minor = torch.cuda.get_device_capability()
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
-        flags = ["-O3"]                     # no --use_fast_math: same arithmetic as the Triton kernels
+        flags = ["-O3", f"-DHD={H}", f"-DKB={K}"]                     # no --use_fast_math: same arithmetic as the Triton kernels
         if sys.platform == "win32":   # newer MSVC than this CUDA version officially supports (see docs)
             flags += ["-allow-unsupported-compiler", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
         with open(_SRC) as f:
             src = f.read()
-        _EXT = load_inline("factorized_tiles_cuda", cpp_sources=_DECL, cuda_sources=src,
+        name = "factorized_tiles_cuda" if (H, K) == (16, 32) else f"factorized_tiles_cuda_h{H}_k{K}"
+        _EXT[(H, K)] = load_inline(name, cpp_sources=_DECL, cuda_sources=src,
                            functions=["fwd", "dtau", "pgrad"], extra_cuda_cflags=flags,
                            extra_cflags=["/O2" if sys.platform == "win32" else "-O3"], verbose=False)
-    return _EXT
+    return _EXT[(H, K)]
 
 
 class _RenderTilesCUDA(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tile_prims, ranges, cam_v, dims, bg, samples, jitter, want_grad, *params):
         W, Hh, ntx, nty = dims
-        p = [t.detach().float().contiguous() for t in params]
+        p = [t.detach().float().contiguous() for t in params]       # ..., cw, beta (empty: Gaussian)
         color_uv = p[9].dim() == 3
+        hk = tuple(p[6].shape[1:])                 # A: (N, H, K)
         bgl = [float(x) for x in bg.tolist()]
-        out, tfin, last, abuf, cbuf = _ext().fwd(ranges, tile_prims, p, cam_v, W, Hh, ntx, nty, bgl, float(jitter),
+        out, tfin, last, abuf, cbuf = _ext(*hk).fwd(ranges, tile_prims, p, cam_v, W, Hh, ntx, nty, bgl, float(jitter),
                                                  ft.ALPHA_MIN, ft.ALPHA_MAX, ft.T_MIN, samples, color_uv, want_grad)
         ctx.save_for_backward(tile_prims, ranges, tfin, last, abuf, cbuf, *p)
-        ctx.meta = (cam_v, dims, bgl, float(jitter), samples, color_uv)
+        ctx.meta = (cam_v, dims, bgl, float(jitter), samples, color_uv, hk)
         return out
 
     @staticmethod
     def backward(ctx, gout):
         tile_prims, ranges, tfin, last, abuf, cbuf, *p = ctx.saved_tensors
-        cam_v, (W, Hh, ntx, nty), bgl, jitter, samples, color_uv = ctx.meta
+        cam_v, (W, Hh, ntx, nty), bgl, jitter, samples, color_uv, hk = ctx.meta
         grads = [torch.zeros_like(t) for t in p]
-        ext = _ext()
+        ext = _ext(*hk)
         # 1. dL/dtau per composited pair (in place in abuf), colour gradients (cbuf: dL/d pair colour)
         ext.dtau(ranges, tile_prims, gout.contiguous().float(), tfin, last, abuf, cbuf, p[8], grads[8], cam_v,
                  W, Hh, ntx, nty, bgl, ft.ALPHA_MAX, color_uv)
@@ -107,7 +110,7 @@ class _RenderTilesCUDA(torch.autograd.Function):
          pair_gc) = _compact_pairs(abuf, tile_prims, ranges, cbuf if color_uv else None)
         if chunk_prim.numel():
             ext.pgrad(chunk_prim, chunk_start, chunk_end, pair_tile, pair_pix, pair_dtau, pair_gc.contiguous(), p,
-                      grads[:8] + [grads[9]], cam_v, W, Hh, ntx, jitter, samples, color_uv)
+                      grads[:8] + grads[9:], cam_v, W, Hh, ntx, jitter, samples, color_uv)
         return (None,) * 8 + tuple(grads)
 
 
@@ -121,6 +124,7 @@ def render_tiles_cuda(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, ji
             [float(cam.fx), float(cam.fy)]
     params = [prim[k] for k in PARAM_NAMES[:-1]]
     params.append(prim["cw"] if "cw" in prim else torch.zeros(1, device=bg.device))
+    params.append(prim["beta"] if "beta" in prim else torch.zeros(0, device=bg.device))   # learnable 2D profile
     want_grad = torch.is_grad_enabled() and any(t.requires_grad for t in params)
     return _RenderTilesCUDA.apply(tile_prims, ranges, cam_v, (cam.W, cam.H, ntx, nty), bg, samples, jitter,
                                   want_grad, *params)

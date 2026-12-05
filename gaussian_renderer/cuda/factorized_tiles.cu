@@ -11,7 +11,8 @@
 //   pgrad_kernel   one block per chunk of a primitive's pairs (compacted in PyTorch): per-sample gradients
 //                  of the geometry, opacity and network parameters, reduced in shared memory, one
 //                  atomicAdd per parameter per chunk
-// Fixed sizes: hidden width H = 16, depth bins K = 32 (the model's defaults).
+// Sizes are compile-time constants: hidden width HD (default 16) and depth bins KB (default 32); the
+// Python wrapper builds one extension per (H, K) with -DHD=... -DKB=... (both multiples of 4).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -19,11 +20,19 @@
 
 #define TILE 16
 #define NPIX 256
-#define HD 16                 // hidden width of the q-network
-#define KB 32                 // depth bins
+#ifndef HD
+#define HD 16                 // hidden width of the q-network (set per build with -DHD=..., see the wrapper)
+#endif
+#ifndef KB
+#define KB 32                 // depth bins (-DKB=...)
+#endif
+static_assert(HD % 4 == 0 && KB % 4 == 0, "float4 loads need H and K to be multiples of 4");
 #define BATCH 8               // primitives per shared-memory batch in the forward
 #define NT 64                 // threads (pairs) per block in pgrad_kernel
-#define NEXTRA (KB + 3 * HD + HD * 3)   // pgrad outputs besides dL/dA: c, w1u, w1v, b1, cw (128)
+#define NEXTRA (KB + 3 * HD + HD * 3)   // pgrad outputs besides dL/dA: c, w1u, w1v, b1, cw (128 at 16/32)
+#define NBLK ((HD / 2) * (KB / 4))       // 2 x 4 blocks of dL/dA (64 at 16/32)
+#define NBI ((NBLK + NT - 1) / NT)       // blocks per thread
+#define NEI ((NEXTRA + NT - 1) / NT)     // other outputs per thread
 
 struct Cam {
     float cx, cy, cz, C[9], fx, fy;
@@ -37,14 +46,17 @@ struct __align__(16) Prim {   // one primitive's parameters (shared memory)
     float cw[HD * 3];         // colour head (optional)
     float mu[3], R[9], s[3], rho;
     float col[3];
+    float beta;               // 2D-profile exponent (2 = Gaussian; learnable with --profile)
 };
 
 struct Params {
     const float *mu, *R, *s, *rho, *w1, *b1, *A, *c, *col, *cw;
+    const float* beta;        // nullptr: Gaussian profile
 };
 
 struct Grads {
     float *mu, *R, *s, *rho, *w1, *b1, *A, *c, *cw;
+    float* beta;              // nullptr unless the profile is learnable
 };
 
 __device__ __forceinline__ void load_prim(Prim& P, const Params& p, int64_t pid, int tid, int nth, bool color_uv,
@@ -67,7 +79,16 @@ __device__ __forceinline__ void load_prim(Prim& P, const Params& p, int64_t pid,
         P.s[q] = p.s[pid * 3 + q];
         P.col[q] = p.col[pid * 3 + q];
     }
-    if (tid == 0) P.rho = p.rho[pid];
+    if (tid == 0) {
+        P.rho = p.rho[pid];
+        P.beta = p.beta ? p.beta[pid] : 2.f;
+    }
+}
+
+// 2D profile g = exp(-4.5 r^beta), r^2 = hu^2 + hv^2 (beta = 2: the Gaussian exp(-4.5 r^2)). With
+// e = r^beta computed as max(r^2, 1e-12)^(beta / 2), as in the PyTorch reference (scene/factorized_local.py).
+__device__ __forceinline__ float profile_e(float beta, float r2) {
+    return beta == 2.f ? r2 : expf(0.5f * beta * logf(fmaxf(r2, 1e-12f)));
 }
 
 __device__ __forceinline__ void pixel_ray(const Cam& cam, int px, int py, float& dx, float& dy, float& dz) {
@@ -124,7 +145,7 @@ struct Smp {                  // one sample's density and the intermediate value
 __device__ __forceinline__ Smp sample(const Prim& P, float hu, float hv, float hw, bool valid, float h[HD]) {
     Smp r;
     r.inside = valid && fabsf(hu) <= 1.f && fabsf(hv) <= 1.f && fabsf(hw) <= 1.f;
-    r.g = expf(-4.5f * (hu * hu + hv * hv));
+    r.g = expf(-4.5f * profile_e(P.beta, hu * hu + hv * hv));
 #pragma unroll
     for (int j = 0; j < HD; ++j) h[j] = tanhf(P.w1u[j] * hu + P.w1v[j] * hv + P.b1[j]);
     const float f = (fminf(fmaxf(hw, -1.f), 1.f) + 1.f) * (0.5f * (KB - 1));
@@ -298,21 +319,24 @@ __global__ void __launch_bounds__(NT) pgrad_kernel(
     __shared__ __align__(16) float sh_h[NT][HD];
     __shared__ __align__(16) float sh_gl[NT][KB];
     __shared__ float sh_gz[NT][HD], sh_u[NT], sh_v[NT], sh_gd[NT][3];
-    __shared__ float red[NT / 32][16];
+    __shared__ float red[NT / 32][17];
     const int tid = threadIdx.x;
     const int64_t pid = chunk_prim[blockIdx.x], a_ = chunk_start[blockIdx.x], b_ = chunk_end[blockIdx.x];
     load_prim(P, prm, pid, tid, NT, color_uv, true);
     __syncthreads();
-    // this thread's share of the network-parameter gradients: a 2 x 4 block of dL/dA (rows 2 jj, 2 jj + 1,
-    // columns 4 kq .. 4 kq + 3), and outputs tid and tid + NT of the other 128 (c, w1u, w1v, b1, cw)
-    const int jj = tid / (KB / 4), kq = tid % (KB / 4);
-    float oA[8], oE[2];
+    // this thread's share of the network-parameter gradients: 2 x 4 blocks b = tid + NT i of dL/dA (rows
+    // 2 jj, 2 jj + 1, columns 4 kq .. 4 kq + 3 with jj = b / (K/4), kq = b % (K/4)), and outputs tid + NT i of
+    // the other NEXTRA (c, w1u, w1v, b1, cw)
+    float oA[NBI][8], oE[NEI];
 #pragma unroll
-    for (int m = 0; m < 8; ++m) oA[m] = 0.f;
-    oE[0] = oE[1] = 0.f;
-    float sc[16];                            // mu (3), R (9, row-major), s (3), rho
+    for (int i = 0; i < NBI; ++i)
 #pragma unroll
-    for (int q = 0; q < 16; ++q) sc[q] = 0.f;
+        for (int m = 0; m < 8; ++m) oA[i][m] = 0.f;
+#pragma unroll
+    for (int i = 0; i < NEI; ++i) oE[i] = 0.f;
+    float sc[17];                            // mu (3), R (9, row-major), s (3), rho, beta
+#pragma unroll
+    for (int q = 0; q < 17; ++q) sc[q] = 0.f;
     float h[HD], gz[HD];
     for (int64_t r0 = a_; r0 < b_; r0 += NT) {
         const int64_t r = r0 + tid;
@@ -400,7 +424,16 @@ __global__ void __launch_bounds__(NT) pgrad_kernel(
                 for (int k = 0; k < KB; ++k) sh_gl[tid][k] = 0.f;
             }
             // B2: h = tanh(W1 (u, v) + b1)
-            float ghu = -9.f * hu * g * gg, ghv = -9.f * hv * g * gg;
+            float ghu, ghv;
+            if (!gr.beta) {       // Gaussian profile
+                ghu = -9.f * hu * g * gg; ghv = -9.f * hv * g * gg;
+            } else {      // dg/dr2 = -4.5 g (beta / 2) e / r2 (0 below the clamp); dg/dbeta = -4.5 g e ln(r2) / 2
+                const float r2 = hu * hu + hv * hv, r2c = fmaxf(r2, 1e-12f), lr = logf(r2c);
+                const float e = expf(0.5f * P.beta * lr);
+                const float gr2 = r2 >= 1e-12f ? -4.5f * g * gg * 0.5f * P.beta * e / r2c : 0.f;
+                ghu = 2.f * hu * gr2; ghv = 2.f * hv * gr2;
+                sc[16] += -4.5f * g * gg * e * 0.5f * lr;
+            }
 #pragma unroll
             for (int j = 0; j < HD; ++j) {
                 gz[j] *= 1.f - h[j] * h[j];
@@ -429,17 +462,25 @@ __global__ void __launch_bounds__(NT) pgrad_kernel(
             sh_gd[tid][0] = gd0 * msk; sh_gd[tid][1] = gd1 * msk; sh_gd[tid][2] = gd2 * msk;
             __syncthreads();
             // dL/dA += h^T gl: register-tiled, 8 multiply-adds per two (vector) shared-memory loads
-            for (int row = 0; row < nrows; ++row) {
-                const float2 h2 = *reinterpret_cast<const float2*>(&sh_h[row][2 * jj]);
-                const float4 g4 = *reinterpret_cast<const float4*>(&sh_gl[row][4 * kq]);
-                oA[0] += h2.x * g4.x; oA[1] += h2.x * g4.y; oA[2] += h2.x * g4.z; oA[3] += h2.x * g4.w;
-                oA[4] += h2.y * g4.x; oA[5] += h2.y * g4.y; oA[6] += h2.y * g4.z; oA[7] += h2.y * g4.w;
+#pragma unroll
+            for (int i = 0; i < NBI; ++i) {
+                const int b = tid + NT * i;
+                if (b >= NBLK) break;
+                const int jj = b / (KB / 4), kq = b % (KB / 4);
+                float* o8 = oA[i];
+                for (int row = 0; row < nrows; ++row) {
+                    const float2 h2 = *reinterpret_cast<const float2*>(&sh_h[row][2 * jj]);
+                    const float4 g4 = *reinterpret_cast<const float4*>(&sh_gl[row][4 * kq]);
+                    o8[0] += h2.x * g4.x; o8[1] += h2.x * g4.y; o8[2] += h2.x * g4.z; o8[3] += h2.x * g4.w;
+                    o8[4] += h2.y * g4.x; o8[5] += h2.y * g4.y; o8[6] += h2.y * g4.z; o8[7] += h2.y * g4.w;
+                }
             }
 #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < NEI; ++m) {
                 const int o = tid + NT * m;
                 float v = 0.f;
-                if (o < KB) {
+                if (o >= NEXTRA) {
+                } else if (o < KB) {
                     for (int row = 0; row < nrows; ++row) v += sh_gl[row][o];
                 } else if (o < KB + HD) {
                     for (int row = 0; row < nrows; ++row) v += sh_gz[row][o - KB] * sh_u[row];
@@ -458,35 +499,43 @@ __global__ void __launch_bounds__(NT) pgrad_kernel(
     }
     // network parameters: one atomicAdd per output per chunk
 #pragma unroll
-    for (int m = 0; m < 8; ++m)
-        if (oA[m] != 0.f) atomicAdd(gr.A + pid * HD * KB + (2 * jj + m / 4) * KB + 4 * kq + m % 4, oA[m]);
+    for (int i = 0; i < NBI; ++i) {
+        const int b = tid + NT * i;
+        if (b >= NBLK) break;
+        const int jj = b / (KB / 4), kq = b % (KB / 4);
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < 8; ++m)
+            if (oA[i][m] != 0.f)
+                atomicAdd(gr.A + pid * HD * KB + (2 * jj + m / 4) * KB + 4 * kq + m % 4, oA[i][m]);
+    }
+#pragma unroll
+    for (int m = 0; m < NEI; ++m) {
         const int o = tid + NT * m;
         const float v = oE[m];
-        if (v == 0.f) continue;
+        if (o >= NEXTRA || v == 0.f) continue;
         if (o < KB) atomicAdd(gr.c + pid * KB + o, v);
         else if (o < KB + HD) atomicAdd(gr.w1 + pid * 2 * HD + (o - KB), v);
         else if (o < KB + 2 * HD) atomicAdd(gr.w1 + pid * 2 * HD + HD + (o - KB - HD), v);
         else if (o < KB + 3 * HD) atomicAdd(gr.b1 + pid * HD + (o - KB - 2 * HD), v);
         else if (color_uv) atomicAdd(gr.cw + pid * HD * 3 + (o - KB - 3 * HD), v);
     }
-    // geometry and opacity: block reduction of the 16 per-thread sums
+    // geometry, opacity and profile exponent: block reduction of the 17 per-thread sums
 #pragma unroll
-    for (int q = 0; q < 16; ++q) {
+    for (int q = 0; q < 17; ++q) {
         const float v = warp_sum(sc[q]);
         if ((tid & 31) == 0) red[tid >> 5][q] = v;
     }
     __syncthreads();
-    if (tid < 16) {
+    if (tid < 17) {
         float v = 0.f;
 #pragma unroll
         for (int w = 0; w < NT / 32; ++w) v += red[w][tid];
         float* dst = tid < 3 ? gr.mu + pid * 3 + tid
                    : tid < 12 ? gr.R + pid * 9 + (tid - 3)
                    : tid < 15 ? gr.s + pid * 3 + (tid - 12)
-                   : gr.rho + pid;
-        if (v != 0.f) atomicAdd(dst, v);
+                   : tid < 16 ? gr.rho + pid
+                   : (gr.beta ? gr.beta + pid : nullptr);
+        if (v != 0.f && dst) atomicAdd(dst, v);
     }
 }
 
@@ -502,12 +551,13 @@ static Cam make_cam(const std::vector<double>& c, int64_t W, int64_t Hh, int64_t
 }
 
 static Params make_params(const std::vector<torch::Tensor>& p) {
-    TORCH_CHECK(p.size() == 10, "params: mu, R, s, rho, w1, b1, A, c, color, cw");
+    TORCH_CHECK(p.size() == 11, "params: mu, R, s, rho, w1, b1, A, c, color, cw, beta (empty: Gaussian)");
     for (const auto& t : p) TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.scalar_type() == torch::kFloat);
-    TORCH_CHECK(p[6].size(1) == HD && p[6].size(2) == KB, "compiled for H = 16, K = 32");
+    TORCH_CHECK(p[6].size(1) == HD && p[6].size(2) == KB, "built for another hidden width / number of depth bins");
     return Params{p[0].data_ptr<float>(), p[1].data_ptr<float>(), p[2].data_ptr<float>(), p[3].data_ptr<float>(),
                   p[4].data_ptr<float>(), p[5].data_ptr<float>(), p[6].data_ptr<float>(), p[7].data_ptr<float>(),
-                  p[8].data_ptr<float>(), p[9].data_ptr<float>()};
+                  p[8].data_ptr<float>(), p[9].data_ptr<float>(),
+                  p[10].numel() ? p[10].data_ptr<float>() : nullptr};
 }
 
 std::vector<torch::Tensor> fwd(torch::Tensor ranges, torch::Tensor tprims, std::vector<torch::Tensor> params,
@@ -553,10 +603,11 @@ void pgrad(torch::Tensor chunk_prim, torch::Tensor chunk_start, torch::Tensor ch
            double jitter, int64_t S, bool color_uv) {
     const Cam cam = make_cam(cam_v, W, Hh, ntx);
     const Params prm = make_params(params);
-    TORCH_CHECK(grads.size() == 9, "grads: mu, R, s, rho, w1, b1, A, c, cw");
+    TORCH_CHECK(grads.size() == 10, "grads: mu, R, s, rho, w1, b1, A, c, cw, beta");
     Grads gr{grads[0].data_ptr<float>(), grads[1].data_ptr<float>(), grads[2].data_ptr<float>(),
              grads[3].data_ptr<float>(), grads[4].data_ptr<float>(), grads[5].data_ptr<float>(),
-             grads[6].data_ptr<float>(), grads[7].data_ptr<float>(), grads[8].data_ptr<float>()};
+             grads[6].data_ptr<float>(), grads[7].data_ptr<float>(), grads[8].data_ptr<float>(),
+             grads[9].numel() ? grads[9].data_ptr<float>() : nullptr};
     const int nch = (int)chunk_prim.size(0);
     if (nch > 0)
         pgrad_kernel<<<nch, NT, 0, at::cuda::getCurrentCUDAStream()>>>(

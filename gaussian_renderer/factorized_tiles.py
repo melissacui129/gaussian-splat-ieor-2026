@@ -64,6 +64,8 @@ def prepare(model, cam):
     prim["c"] = (torch.bmm(model.p["qb2"][:, None, :], kg.transpose(1, 2)).squeeze(1) + _prior(prim)).contiguous()
     if getattr(model, "color_uv", False):
         prim["cw"] = model.p["cw"]                       # (N,H,3) colour head on the q-network's hidden layer
+    if getattr(model, "profile", False):
+        prim["beta"] = model.betas()                     # (N,) learnable 2D-profile exponents
     with torch.no_grad():
         ntx, nty = math.ceil(cam.W / TILE), math.ceil(cam.H / TILE)
         vis, tx0, tx1, ty0, ty1, radius = _tile_rects(model, cam)
@@ -138,7 +140,7 @@ def render_tiles_torch(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, j
         if pp.numel():
             res = optical_depth_torch(ids[ll], x[pp, ll], dt[pp, ll], prim["mu"], prim["R"].view(-1, 3, 3),
                                       prim["s"], prim["rho"], prim["w1"], prim["b1"], prim["w2"],
-                                      prim["b2"], prim["kg"], _prior(prim), prim.get("cw"))
+                                      prim["b2"], prim["kg"], _prior(prim), prim.get("cw"), prim.get("beta"))
             tau_hit = res[0] if "cw" in prim else res
             tau = tau.index_put((pp, ll), tau_hit)
             if "cw" in prim:                                              # + colour-head mean
@@ -635,6 +637,8 @@ def render_tiles_triton(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, 
         # The backward recovers each layer's transmittance as T_final / prod(1 - alpha), as 3DGS does;
         # without the early stop T_final can underflow to 0 in float32 and the gradients break.
         raise ValueError("render_tiles_triton requires T_MIN > 0 (3DGS early stop)")
+    if "beta" in prim:
+        raise NotImplementedError("learnable 2D profile: CUDA backend only (--backend cuda)")
     ntx, nty = tiles_xy
     c = cam.center.tolist()
     cam_args = (c[0], c[1], c[2], cam.R, float(cam.fx), float(cam.fy), cam.W, cam.H, ntx, nty)
