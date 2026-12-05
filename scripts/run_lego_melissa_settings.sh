@@ -11,7 +11,7 @@
 # from its last checkpoint (every 500 iterations); a finished run is skipped
 set -e
 PY=${PY:-python}
-COMMON="-s data/nerf_synthetic/lego -w -r 2 --iterations 7000 --renderer tiles --backend triton
+COMMON="-s data/nerf_synthetic/lego -w -r 2 --iterations 7000 --renderer tiles --backend cuda
         --densify_until 2.143 --init carve --init_prims 2000 --resume"
 "$PY" -W ignore train_factorized.py $COMMON --max_prims 8000 -m output/melissa_settings_lego_tiles_8k
 "$PY" -W ignore train_factorized.py $COMMON --max_prims 32000 -m output/melissa_settings_lego_tiles_32k

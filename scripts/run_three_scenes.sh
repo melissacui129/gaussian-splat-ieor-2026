@@ -8,8 +8,8 @@
 #     rand_color  equal start + colour head (colour varies across each primitive, --color_uv)
 # Order = importance, so a partial run is still useful. Every run is skipped if finished and resumes
 # from its checkpoint if interrupted: just run the script again.
-#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] [BACKEND=cuda] bash scripts/run_three_scenes.sh
-# BACKEND: tile-renderer kernels, triton (default) or cuda (hand-written, ~2x faster training; same results)
+#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] [BACKEND=triton] bash scripts/run_three_scenes.sh
+# BACKEND: tile-renderer kernels, cuda (default, hand-written; used for all runs since 2026-12-05) or triton
 # BUDGETS applies to our runs; the 3DGS baselines always include 8K and 32K (a few minutes each).
 # VARIANTS selects our variants; SKIP_KERBL=1 skips the 3DGS part (on Insomnia 3DGS runs as separate jobs,
 # hpc/kerbl_paper.sbatch; this script's 3DGS part is for the Windows laptop). Insomnia: hpc/three_scenes.sbatch
@@ -19,7 +19,7 @@ SCENES=${SCENES:-lego chair ficus}
 SEEDS=${SEEDS:-0}
 BUDGETS=${BUDGETS:-8000 32000}
 VARIANTS=${VARIANTS:-rand_color rand carve}
-BACKEND=${BACKEND:-triton}
+BACKEND=${BACKEND:-cuda}
 export PY
 
 ours() {   # scene variant budget seed
