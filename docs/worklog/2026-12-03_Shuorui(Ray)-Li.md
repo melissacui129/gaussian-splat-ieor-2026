@@ -219,3 +219,31 @@ q-network's output layer into the k-grid (one 16×32 product per sample instead 
 The math is the same, so the +0.68 dB is run-to-run variation (float atomics make every run slightly
 different, before and after this change), not an improvement. It also says that differences below ~0.7 dB
 between single runs should not be trusted: compare methods over several seeds.
+
+## 10. CUDA port of our renderer (done 2026-12-04)
+
+*Shuorui(Ray) Li.* Goal: time our renderer against 3DGS's CUDA rasterizer on equal terms (both hand-written
+CUDA, same laptop). Details, optimisation steps and tables: `docs/kernels.md` section 9.
+
+- New: `gaussian_renderer/cuda/factorized_tiles.cu` (forward, back-to-front dtau, per-primitive gradients,
+  colour head), `gaussian_renderer/factorized_tiles_cuda.py`; `train_factorized.py --backend cuda`
+  (with `--renderer tiles`); `tests/test_tiles.py` checks both backends (all pass);
+  `scripts/bench_tiles.py --backend`.
+- The first port was slower than Triton (register spills, one shared-memory load per multiply-add). After
+  `float4` loads, an online softmax over the 32 depth bins and a register-tiled reduction: training step
+  **57 ms vs 103 ms** (Triton) at 8K / 400 px, 129 vs 203 ms at 32K.
+- Lego 8K at Melissa's settings with CUDA: **10.0 min** training (Triton 18.7 min), 27.13 dB (noise level
+  of the Triton runs 27.11 / 27.79). Results: `results/2026-12-04_lego_melissa_settings/ours_tiles_8k_cuda/`.
+
+**Equal-terms comparison with 3DGS (Lego, 400 px, 7K iterations, same laptop GPU):**
+
+| | primitives | PSNR | train | render |
+|---|---|---|---|---|
+| 3DGS capped at 8K | 8,000 | 29.22 | 3.2 min | 0.9 ms |
+| ours 8K (CUDA) | 7,997 | 27.13 | 10.0 min | 43.8 ms |
+| 3DGS uncapped | 220,423 | 34.01 | 9.6 min | 2.8 ms |
+
+Conclusion: with both in CUDA, ours trains ~3× slower and renders ~50× slower per primitive. The gap
+is the model's per-primitive work (8 network samples per pixel–primitive pair vs one Gaussian), not the
+implementation. Speed must come from the model side (fewer samples, smaller networks, caching
+view-independent logits at render time), which fits the planned network-shrinking experiments.

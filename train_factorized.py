@@ -22,6 +22,14 @@ from scene.dataset_readers import sceneLoadTypeCallbacks
 from scene.factorized_local import LocalFactorizedModel
 from gaussian_renderer.factorized_splat import Cam, render_block, render_image, TILE, _tile_rects
 from gaussian_renderer.factorized_tiles import prepare as prepare_tiles, render_tiles_triton
+
+
+def tile_renderer(backend):
+    """Stage-2 tile renderer for --renderer tiles: hand-written CUDA kernels (--backend cuda) or Triton."""
+    if backend == "cuda":
+        from gaussian_renderer.factorized_tiles_cuda import render_tiles_cuda
+        return render_tiles_cuda
+    return render_tiles_triton
 from utils.general_utils import get_expon_lr_func
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, ssim
@@ -117,7 +125,8 @@ def carve_init(train, n_init, bound=1.5, n_samples=400_000, device="cuda"):
 
 # ---------------------------------------------------------------- eval
 @torch.no_grad()
-def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="patch", precision="ieee"):
+def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="patch", precision="ieee",
+             backend="triton"):
     from lpipsPyTorch.modules.lpips import LPIPS
     lp = LPIPS("vgg", "0.1").to(bg.device).eval()
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
@@ -127,7 +136,7 @@ def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="p
         torch.cuda.synchronize(); t = time.perf_counter()
         if renderer == "tiles":
             prep = prepare_tiles(model, v["cam"])
-            img = render_tiles_triton(*prep, v["cam"], bg, samples, 0.0, precision=precision)
+            img = tile_renderer(backend)(*prep, v["cam"], bg, samples, 0.0, precision=precision)
             st = {"candidates": int(prep[2][-1]) * TILE * TILE, "hits": 0, "truncated": 0,
                   "rays": v["cam"].W * v["cam"].H}       # candidates = tile entries x pixels per tile
         else:
@@ -184,8 +193,9 @@ def main():
     ap.add_argument("--rf_features", type=int, default=32, help="Performer random features")
     ap.add_argument("--sh_degree", type=int, default=3)
     ap.add_argument("--samples", type=int, default=8, help="samples per primitive segment")
-    ap.add_argument("--backend", choices=["torch", "triton"], default="torch",
-                    help="optical depth: plain PyTorch or fused Triton kernels (docs/kernels.md)")
+    ap.add_argument("--backend", choices=["torch", "triton", "cuda"], default="torch",
+                    help="optical depth: plain PyTorch or fused Triton kernels (docs/kernels.md); with "
+                         "--renderer tiles: triton or cuda (hand-written CUDA kernels, same results)")
     ap.add_argument("--kernel_precision", choices=["ieee", "tf32"], default="ieee")
     ap.add_argument("--max_hits", type=int, default=64, help="max primitives composited per ray")
     ap.add_argument("--renderer", choices=["patch", "tiles"], default="patch",
@@ -251,6 +261,8 @@ def main():
     bg = torch.tensor([1.0, 1, 1] if args.white_background else [0.0, 0, 0], device=dev)
     log(f"train views {len(train)}, test views {len(test)}, {train[0]['cam'].W}x{train[0]['cam'].H}, extent {extent:.3f}")
 
+    if args.backend == "cuda" and args.renderer != "tiles":
+        raise SystemExit("--backend cuda needs --renderer tiles")
     if args.color_uv and (args.renderer != "tiles" or args.attention != "exact"):
         raise SystemExit("--color_uv needs --renderer tiles and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
@@ -330,8 +342,8 @@ def main():
             # full image, as 3DGS; a random global offset of the 8 sample positions per step plays the
             # role of the stratified jitter of the patch renderer
             prep = prepare_tiles(model, c)
-            out = render_tiles_triton(*prep, c, bg, args.samples, random.uniform(-0.5, 0.5),
-                                      precision=args.kernel_precision)
+            out = tile_renderer(args.backend)(*prep, c, bg, args.samples, random.uniform(-0.5, 0.5),
+                                              precision=args.kernel_precision)
             img = out.permute(1, 2, 0)
             gt = v["img"].float() / 255.0
             with torch.no_grad():
@@ -393,7 +405,7 @@ def main():
         diff = None      # the tile kernels are checked against their reference in tests/test_tiles.py
 
     res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits,
-                   renderer=args.renderer, precision=args.kernel_precision)
+                   renderer=args.renderer, precision=args.kernel_precision, backend=args.backend)
     n_params = model.num_params()
     res.update(method=f"Factorized v2 ({args.attention}{', colour head' if args.color_uv else ''})",
                init=args.init, init_prims=args.init_prims, max_prims=args.max_prims, seed=args.seed, backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),

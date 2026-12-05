@@ -1,6 +1,7 @@
 """
-Tests for gaussian_renderer/factorized_tiles.py (stage-2 fused tile renderer): the Triton kernels must
-reproduce the PyTorch reference render_tiles_torch (image and the gradient of every model parameter).
+Tests for the stage-2 fused tile renderer: the Triton kernels (gaussian_renderer/factorized_tiles.py) and
+the CUDA kernels (gaussian_renderer/factorized_tiles_cuda.py) must each reproduce the PyTorch reference
+render_tiles_torch (image and the gradient of every model parameter).
 
     python tests/test_tiles.py [path/to/trained/model.pt]
 
@@ -18,6 +19,9 @@ import factorized_compat  # noqa: F401,E402
 import gaussian_renderer.factorized_tiles as ft  # noqa: E402
 from gaussian_renderer.factorized_splat import Cam  # noqa: E402
 from gaussian_renderer.factorized_tiles import prepare, render_tiles_torch, render_tiles_triton  # noqa: E402
+from gaussian_renderer.factorized_tiles_cuda import render_tiles_cuda  # noqa: E402
+
+BACKENDS = {"triton": render_tiles_triton, "cuda": render_tiles_cuda}
 from scene.factorized_local import LocalFactorizedModel  # noqa: E402
 
 
@@ -74,23 +78,26 @@ def compare(m, cam, label, jitter=0.0, rules=True):
     prep = prepare(m, cam)
     img_r = render_tiles_torch(*prep, cam, bg, 8, jitter)
     g_r = grads_of(m, img_r, upstream)
-    prep = prepare(m, cam)
-    img_t = render_tiles_triton(*prep, cam, bg, 8, jitter, precision="ieee")
-    g_t = grads_of(m, img_t, upstream)
-    d = (img_t - img_r).abs().amax(0)
-    pix = d.max().item()
-    n_off = int((d > 1e-4).sum())
     scale = max(g.norm().item() for g in g_r.values())
-    errs = {k: ((g_t[k] - g).norm() / g.norm()).item() for k, g in g_r.items() if g.norm().item() > 1e-5 * scale}
-    n_entries = int(prep[2][-1])
-    print(f"[{label}] {cam.W}x{cam.H}, {m.N} prims, {n_entries} tile entries | max pixel diff {pix:.2e} "
-          f"({n_off} px > 1e-4) | max rel. grad diff {max(errs.values()):.2e} ({max(errs, key=errs.get)})")
-    if rules:
-        assert pix < 1.0 / 255.0 and n_off <= max(3, d.numel() // 1000), (pix, n_off)
-        assert max(errs.values()) < 2e-2, errs        # a flipped primitive also changes its gradients
-    else:
-        assert pix < 1e-4, pix
-        assert max(errs.values()) < 1e-3, errs
+    for name, fn in BACKENDS.items():
+        prep = prepare(m, cam)
+        img_t = fn(*prep, cam, bg, 8, jitter, precision="ieee")
+        g_t = grads_of(m, img_t, upstream)
+        d = (img_t - img_r).abs().amax(0)
+        pix = d.max().item()
+        n_off = int((d > 1e-4).sum())
+        errs = {k: ((g_t[k] - g).norm() / g.norm()).item() for k, g in g_r.items()
+                if g.norm().item() > 1e-5 * scale}
+        n_entries = int(prep[2][-1])
+        print(f"[{label}, {name}] {cam.W}x{cam.H}, {m.N} prims, {n_entries} tile entries | max pixel diff "
+              f"{pix:.2e} ({n_off} px > 1e-4) | max rel. grad diff {max(errs.values()):.2e} "
+              f"({max(errs, key=errs.get)})")
+        if rules:
+            assert pix < 1.0 / 255.0 and n_off <= max(3, d.numel() // 1000), (name, pix, n_off)
+            assert max(errs.values()) < 2e-2, (name, errs)    # a flipped primitive also changes its gradients
+        else:
+            assert pix < 1e-4, (name, pix)
+            assert max(errs.values()) < 1e-3, (name, errs)
     ft.ALPHA_MIN, ft.T_MIN = 1.0 / 255.0, 1e-4
     return pix, errs
 

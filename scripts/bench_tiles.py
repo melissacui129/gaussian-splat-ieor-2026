@@ -1,8 +1,9 @@
 """
-Speed of the stage-2 fused tile renderer (gaussian_renderer/factorized_tiles.py): full-image training step
-(render + L1/SSIM loss + backward) and full-image render, at 400x400 and 800x800, on a trained v2 model.
+Speed of the stage-2 fused tile renderer: full-image training step (render + L1/SSIM loss + backward) and
+full-image render, at 400x400 and 800x800, on a trained v2 model. --backend triton (factorized_tiles.py) or
+cuda (factorized_tiles_cuda.py).
 
-    python scripts/bench_tiles.py --model output/recipe3dgs_lego_r2_7k_carve/model.pt --scene data/nerf_synthetic/lego
+    python scripts/bench_tiles.py --model output/recipe3dgs_lego_r2_7k_carve/model.pt --scene data/nerf_synthetic/lego [--backend cuda]
 """
 import argparse
 import json
@@ -16,11 +17,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import factorized_compat  # noqa: F401,E402
 import train_factorized as tf  # noqa: E402
 from gaussian_renderer.factorized_tiles import prepare, render_tiles_triton  # noqa: E402
+from gaussian_renderer.factorized_tiles_cuda import render_tiles_cuda  # noqa: E402
 from scene.factorized_local import LocalFactorizedModel  # noqa: E402
 from utils.loss_utils import l1_loss, ssim  # noqa: E402
 
 
-def timed(fn, reps=3):
+def timed(fn, reps=5):
     fn()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -36,6 +38,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--scene", required=True)
     ap.add_argument("--precision", default="ieee")
+    ap.add_argument("--backend", choices=["triton", "cuda"], default="triton")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     m = LocalFactorizedModel.from_state(torch.load(args.model, weights_only=False))
@@ -43,8 +46,10 @@ def main():
     for v in m.p.values():
         v.requires_grad_(True)
     bg = torch.ones(3, device="cuda")
-    res = {"gpu": torch.cuda.get_device_name(), "primitives": m.N, "precision": args.precision}
-    print(f"{res['gpu']} | {m.N} primitives | precision {args.precision}")
+    render_tiles = render_tiles_cuda if args.backend == "cuda" else render_tiles_triton
+    res = {"gpu": torch.cuda.get_device_name(), "primitives": m.N, "precision": args.precision,
+           "backend": args.backend}
+    print(f"{res['gpu']} | {m.N} primitives | backend {args.backend} | precision {args.precision}")
     for rdiv, label in ((2, "400px"), (1, "800px")):
         _, _, tv, _ = tf.load_views(args.scene, True, rdiv, "cuda")
         v = tv[0]
@@ -53,10 +58,10 @@ def main():
 
         def render():
             with torch.no_grad():
-                return render_tiles_triton(*prepare(m, cam), cam, bg, precision=args.precision)
+                return render_tiles(*prepare(m, cam), cam, bg, precision=args.precision)
 
         def step():
-            img = render_tiles_triton(*prepare(m, cam), cam, bg, precision=args.precision)
+            img = render_tiles(*prepare(m, cam), cam, bg, precision=args.precision)
             loss = 0.8 * l1_loss(img, gt) + 0.2 * (1 - ssim(img[None], gt[None]))
             for p in m.p.values():
                 p.grad = None

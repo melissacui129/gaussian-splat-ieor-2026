@@ -174,3 +174,71 @@ loads grow as compute shrinks); an exact early-out that bounds $\tau$ without th
 Remaining cost is the per-sample network itself (forward ≈ 40%, backward ≈ 45%, at ~4% of the GPU's
 fp32 peak because the matrices are tiny). Further gains would come from the model (fewer samples,
 smaller H/K) or a hand-written CUDA kernel with warp-level reductions; neither changes results.
+
+## 9. Hand-written CUDA backend (2026-12-04, `gaussian_renderer/cuda/factorized_tiles.cu`)
+*Shuorui(Ray) Li.* Purpose: time our renderer against the 3DGS CUDA rasterizer on equal terms (both
+hand-written CUDA, same laptop). Same algorithm, rules and pair compaction as the Triton kernels (section
+7–8); `prepare()` and `_compact_pairs` are shared, only the three kernels are new. Use `--backend cuda`
+with `--renderer tiles`; Python wrapper `gaussian_renderer/factorized_tiles_cuda.py` (`render_tiles_cuda`,
+same signature as `render_tiles_triton`). Compiled on first use with `torch.utils.cpp_extension.load_inline`
+(~1 min, cached; needs `ninja`; on Windows the MSVC environment and the CUDA toolkit matching torch are
+picked up automatically, flags as in `docs/local_kerbl_build.md`). Fixed sizes H = 16, K = 32.
+
+**Layout (3DGS style).**
+- `fwd_kernel`: one block per 16×16 tile, one thread per pixel; the tile's primitives are loaded 8 at a
+  time into shared memory (A stored transposed, so every logit is a contiguous dot product read with
+  `float4` loads); the block stops when every pixel has stopped (`__syncthreads_count`).
+- `dtau_kernel`: one block per tile, back to front (3DGS recursion); colour gradients summed with warp
+  shuffles, one atomic per warp.
+- `pgrad_kernel`: one block of 64 threads per chunk (≤ 512 pairs of one primitive), one thread per pair;
+  per-sample gradients of geometry/opacity summed in registers (block reduction at the end); the
+  network-weight gradients ($\partial L/\partial A = \sum h^\top g_l$ etc.) are staged per sample in shared
+  memory and reduced by a register-tiled outer product (each thread owns a 2×4 block of $\partial L/\partial A$);
+  one atomic per parameter per chunk.
+
+**Optimisation steps** (Lego 8K model, 400 px, RTX 4070 Laptop; kernel times with CUDA events):
+
+| version | fwd | pgrad | registers fwd / pgrad | note |
+|---|---|---|---|---|
+| first port (per-thread arrays of 32 logits) | 63 ms | 82 ms | 255 / 168 + 2.8 KB spills | 1 block per SM; one shared-memory load per multiply-add |
+| `float4` loads, online softmax in the forward, tiled reduction | 24 ms | 71 ms | 128 / 168 + 2.8 KB spills | |
+| online softmax in pgrad too (logits recomputed, not stored), skip samples with zero gradient | 24 ms | **13 ms** | 128 / 229, no spills | |
+
+The online softmax keeps only the running max and normaliser over the K = 32 logits; the backward
+recomputes the logits once more to form $g_{l,k} = P_k(g_{P,k} - g_p\,p)$ and $\partial L/\partial\mathbf h$.
+That is 1.5× the multiply-adds of the stored-logit version, but without register spills it is 5× faster.
+
+Tests: `tests/test_tiles.py` checks both backends against `render_tiles_torch` (all pass: images ≤ 9e-6,
+gradients ≤ 1.1e-5 relative on random scenes, with and without the colour head; trained Lego 4e-5 / 2e-4).
+
+**Triton vs CUDA** (`scripts/bench_tiles.py --backend ...`, Lego 8K model, full image incl. `prepare()`):
+
+| | Triton render | CUDA render | Triton train step | CUDA train step |
+|---|---|---|---|---|
+| 400 px | 54 ms | 48 ms | 103 ms | **57 ms** (1.8×) |
+| 800 px | 105 ms | 74 ms | 302 ms | **138 ms** (2.2×) |
+| 32K model, 400 px | 102 ms | 86 ms | 203 ms | **129 ms** (1.6×) |
+| 32K model, 800 px | 214 ms | 145 ms | 504 ms | **259 ms** (1.9×) |
+
+Render time is now dominated by `prepare()` (PyTorch: SH colour, folded logits, tile lists; ≈ 9 ms at 8K)
+plus the forward kernel (24 ms at 8K, 400 px); the backward kernels are 17 ms (`dtau` 0.4, compaction 3.3,
+`pgrad` 13).
+
+**Full training run** (Lego, Melissa's settings: 400 px, 7K iterations, 8K budget, carve start;
+`results/2026-12-04_lego_melissa_settings/ours_tiles_8k_cuda/`): **10.0 min** (Triton: 18.7 min),
+27.13 dB / SSIM 0.931 / LPIPS 0.075 (Triton runs: 27.11 and 27.79; same math, run-to-run noise ~0.7 dB).
+
+**Equal-terms speed comparison with 3DGS** (both hand-written CUDA, same RTX 4070 Laptop, Lego 400 px,
+7K iterations, median render time over the 200 test views):
+
+| | primitives | params | PSNR | train | render |
+|---|---|---|---|---|---|
+| 3DGS, capped at 8K | 8,000 | 0.47M | 29.22 | 3.2 min | 0.9 ms |
+| **ours, 8K, CUDA** | 7,997 | 5.46M | 27.13 | 10.0 min | 43.8 ms |
+| 3DGS, uncapped | 220,423 | 13.0M | 34.01 | 9.6 min | 2.8 ms |
+
+With both renderers in CUDA, training is ~3× slower than 3DGS at the same primitive count and rendering
+~50× slower. That gap is the model's per-primitive cost, not the implementation: per (pixel, primitive)
+3DGS evaluates one 2D Gaussian (~10 flops), while ours runs 8 samples through the q-network and a
+32-bin softmax (~8 × (16 tanh + 512 FMA + 32 exp)). Speed-ups from here must come from the model
+(fewer samples, smaller H/K, caching the view-independent folded logits at render time), not from code.
