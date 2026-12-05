@@ -38,15 +38,17 @@ except ImportError:          # the PyTorch reference still works without Triton
 # --------------------------------------------------------------------------------------------
 # Reference implementation (the specification)
 # --------------------------------------------------------------------------------------------
-def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior, cw=None):
+def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior, cw=None, beta=None):
     """Same math as LocalFactorizedModel.density (exact attention) + the sum over samples.
     With cw (N,H,3) (colour head, see LocalFactorizedModel) also returns the density-weighted mean colour
-    offset along each segment, sum_s sigma_s h_s @ cw / sum_s sigma_s (0 where the density is 0)."""
+    offset along each segment, sum_s sigma_s h_s @ cw / sum_s sigma_s (0 where the density is 0).
+    beta (N,): learnable 2D-profile exponents (see scene/factorized_local.py); None = Gaussian."""
+    from scene.factorized_local import profile_2d
     K = kg.shape[1]
     local = torch.bmm(x - mu[prim][:, None, :], R[prim])                        # (F1) (P,S,3)
     sp = s[prim]
     hat = local / (3.0 * sp[:, None, :])                                         # (F2)
-    g = torch.exp(-4.5 * (hat[..., 0] ** 2 + hat[..., 1] ** 2))                  # (F3)
+    g = profile_2d(hat[..., 0], hat[..., 1], None if beta is None else beta[prim][:, None])   # (F3)
     h = torch.tanh(torch.bmm(hat[..., :2], w1[prim]) + b1[prim][:, None, :])     # (F4)
     q = torch.bmm(h, w2[prim]) + b2[prim][:, None, :]
     pmf = torch.softmax(torch.einsum("psd,pkd->psk", q, kg[prim]) + prior, -1)   # (F5)

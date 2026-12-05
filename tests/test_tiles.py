@@ -25,10 +25,10 @@ BACKENDS = {"triton": render_tiles_triton, "cuda": render_tiles_cuda}
 from scene.factorized_local import LocalFactorizedModel  # noqa: E402
 
 
-def random_scene(N=300, seed=0, color_uv=False):
+def random_scene(N=300, seed=0, color_uv=False, **size):
     torch.manual_seed(seed)          # the attention networks are initialised from the global RNG
     g = torch.Generator().manual_seed(seed)
-    m = LocalFactorizedModel(device="cuda", color_uv=color_uv)
+    m = LocalFactorizedModel(device="cuda", color_uv=color_uv, **size)
     m.init_from_points(torch.rand(N, 3, generator=g) * 1.6 - 0.8, torch.rand(N, 3, generator=g))
     with torch.no_grad():
         m.p["rotation"].copy_(torch.randn(N, 4, generator=g))
@@ -39,6 +39,8 @@ def random_scene(N=300, seed=0, color_uv=False):
             m.p[n].copy_(torch.randn(*m.p[n].shape, generator=g) * 0.5)
         if color_uv:                 # a colour head that actually varies across each primitive
             m.p["cw"].copy_(torch.randn(*m.p["cw"].shape, generator=g) * 0.3)
+        if size.get("profile"):      # 2D-profile exponents spread over (1, 8)
+            m.p["profile"].copy_(torch.randn(*m.p["profile"].shape, generator=g) * 1.5)
     m.active_sh_degree = 3
     # camera at distance 4 looking at the origin (Blender-like), COLMAP convention
     import numpy as np
@@ -80,6 +82,8 @@ def compare(m, cam, label, jitter=0.0, rules=True):
     g_r = grads_of(m, img_r, upstream)
     scale = max(g.norm().item() for g in g_r.values())
     for name, fn in BACKENDS.items():
+        if name == "triton" and (getattr(m, "profile", False) or (m.hidden, m.K) != (16, 32)):
+            continue                 # Triton (reference only): default network size, Gaussian profile
         prep = prepare(m, cam)
         img_t = fn(*prep, cam, bg, 8, jitter, precision="ieee")
         g_t = grads_of(m, img_t, upstream)
@@ -114,6 +118,13 @@ if __name__ == "__main__":
         m, cam = random_scene(seed=seed, color_uv=True)
         compare(m, cam, f"random scene {seed}, colour head, strict", rules=False)
         compare(m, cam, f"random scene {seed}, colour head, 3DGS rules")
+    for h, k in ((8, 16), (4, 8), (12, 20)):   # smaller networks (CUDA builds one extension per size)
+        m, cam = random_scene(seed=1, color_uv=True, hidden=h, d_qk=h, num_z_bins=k)
+        compare(m, cam, f"random scene 1, colour head, H={h}, K={k}, strict", rules=False)
+    for seed in (0, 5):              # learnable 2D profile (exponent beta per primitive)
+        m, cam = random_scene(seed=seed, color_uv=True, profile=True)
+        compare(m, cam, f"random scene {seed}, colour head, learnable profile, strict", rules=False)
+        compare(m, cam, f"random scene {seed}, colour head, learnable profile, 3DGS rules")
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         m, cam = trained_scene(sys.argv[1])
         # Only with the 3DGS rules: without the early stop, transmittance through an opaque trained scene
