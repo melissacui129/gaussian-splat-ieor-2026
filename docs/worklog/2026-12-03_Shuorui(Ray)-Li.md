@@ -247,3 +247,38 @@ Conclusion: with both in CUDA, ours trains ~3× slower and renders ~50× slower 
 is the model's per-primitive work (8 network samples per pixel–primitive pair vs one Gaussian), not the
 implementation. Speed must come from the model side (fewer samples, smaller networks, caching
 view-independent logits at render time), which fits the planned network-shrinking experiments.
+
+## 11. Three scenes: equal start and colour head (2026-12-04)
+
+*Shuorui(Ray) Li.* Full table: `results/2026-12-04_three_scenes/README.md`. Our 9 runs ran on the laptop
+with the CUDA backend (the Insomnia jobs had not started after hours in the free-tier queue and were
+cancelled); 3DGS ran on Insomnia (A6000), Lego numbers match the laptop runs (34.00 / 32.30 / 29.17 vs
+34.01 / 32.31 / 29.22).
+
+PSNR at 8K primitives (seed 0):
+
+| | Lego | Chair | Ficus |
+|---|---|---|---|
+| ours, carved start | 26.71 | 32.77 | 24.52 |
+| ours, random start (= capped 3DGS start) | 27.19 | 32.41 | 29.51 |
+| ours, random start + colour head | 28.78 | **33.46** | 30.26 |
+| 3DGS capped 8K | 29.17 | 33.35 | 30.99 |
+
+Findings:
+1. **The colour head is a consistent gain**: +1.59 / +1.05 / +0.75 dB over the same start, with SSIM and
+   LPIPS improving on every scene. First model change that is clearly above the run-to-run noise.
+2. **The start matters only on Ficus**: carved vs random is noise on Lego and Chair, but the 2K carved
+   start loses 5 dB on Ficus (thin branches are poorly covered by space carving). Use the random start.
+3. **At equal primitive count we are now about level with 3DGS** (Chair +0.1, Lego −0.4, Ficus −0.7 dB),
+   at 12× the parameters and ~50× the render time.
+
+**Against the proposal's target** ("significantly fewer distributions than regular Gaussian splats while
+maintaining high quality", `Gaussian_Splats_Problem_3.pdf`): not met yet. Chair at 8K matches 3DGS at
+about 8.3K (interpolating its 8K/32K points), i.e. ~1× fewer. A meaningful claim needs, on every scene
+and over ≥ 3 seeds: same PSNR/SSIM/LPIPS with ≥ ~2× fewer primitives (read off PSNR-vs-count curves from
+a budget sweep of both methods, 1K–32K), with model size and render time reported alongside. The
+proposal also asks for distinct learnable parameters per distribution, so shrinking each primitive's
+networks is in scope; sharing one network across primitives would need the professor's approval.
+
+Next: budget sweep (3DGS 1K–32K on Insomnia; ours with the colour head at 1K/2K/4K/8K, 3 seeds), then
+network shrinking.
