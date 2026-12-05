@@ -9,7 +9,8 @@
 # Arguments: <scene> <output dir, relative to this repo> <iterations> [extra train.py args]
 # Needs hpc/build_kerbl_paper.sbatch to have run once.
 #SBATCH --account=edu
-#SBATCH --partition=short
+#SBATCH --partition=burst
+#SBATCH --qos=burst
 #SBATCH --gres=gpu:A6000:1
 #SBATCH -c 8
 #SBATCH --mem=48G

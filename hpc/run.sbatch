@@ -2,9 +2,10 @@
 # Generic GPU job: runs `python <args...>` from the repo root inside the project env.
 #   sbatch -J v2-lego hpc/run.sbatch train_factorized.py -s data/nerf_synthetic/lego -m output/v2_lego -w -r 2
 # Override resources on the command line, e.g.  sbatch --gres=gpu:h100:1 -t 6:00:00 ...
-# Limits for the edu account: partition short, 12 h max, at most 2 GPUs per user.
+# edu account, partition/QoS burst (tested 2026-12-04; `short` with the default QoS `free` queued for hours).
 #SBATCH --account=edu
-#SBATCH --partition=short
+#SBATCH --partition=burst
+#SBATCH --qos=burst
 #SBATCH --gres=gpu:1
 #SBATCH -c 8
 #SBATCH --mem=48G

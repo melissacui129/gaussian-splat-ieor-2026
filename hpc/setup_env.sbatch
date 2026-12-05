@@ -6,7 +6,8 @@
 # 2026-11-28: the first version failed because GPU nodes have no nvcc even after `module load cuda`.
 # Fix: install the CUDA 12.1 compiler + headers into the env (matches PyTorch's cu121 build).
 #SBATCH --account=edu
-#SBATCH --partition=short
+#SBATCH --partition=burst
+#SBATCH --qos=burst
 #SBATCH --job-name=gs-setup
 #SBATCH --gres=gpu:1
 #SBATCH -c 8

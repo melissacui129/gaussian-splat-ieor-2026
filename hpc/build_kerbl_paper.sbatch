@@ -8,7 +8,8 @@
 #   cd $WORK/kerbl-paper-414b553 && git checkout --detach 414b553 && git submodule update --init --recursive -- submodules
 # Submit from the repo root:  sbatch hpc/build_kerbl_paper.sbatch
 #SBATCH --account=edu
-#SBATCH --partition=short
+#SBATCH --partition=burst
+#SBATCH --qos=burst
 #SBATCH --job-name=build-kerbl-paper
 #SBATCH --gres=gpu:1
 #SBATCH -c 8

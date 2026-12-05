@@ -7,11 +7,19 @@ https://columbiauniversity.atlassian.net/wiki/spaces/rcs/pages/62145124
 | | |
 |---|---|
 | Login | `ssh <UNI>@insomnia.rcs.columbia.edu` (Columbia VPN off campus; UNI password, then Duo) |
-| Slurm account | `edu`, partition `short`, default QoS `free` |
+| Slurm account | `edu`; use partition **`burst`** with QoS **`burst`** (`--partition=burst --qos=burst`). The account's QoS list (checked 2026-12-04): burst, burst_interactive, free, free_interactive, free_short, h012, interactive. Until 2026-12-05 our scripts used partition `short` with the default QoS `free`: jobs waited for hours as `PD (Priority)`. Not every partition accepts every QoS: check a changed request with `sbatch --test-only` first |
 | Max walltime | 12 h per job |
 | GPUs | at most 2 per user at once. Types: `A6000` (48 GB), `l40`, `l40s`, `h100`; choose with `--gres=gpu:A6000:1` |
 | Work dir | `/insomnia001/depts/edu/users/<UNI>`: group storage, **no backups**, the `edu` group is ~97% full |
 | Home | `/insomnia001/home/<UNI>`, 50 GB; keep envs and caches out of it |
+
+## Connecting from an agent (verified 2026-12-04)
+1. The user opens a new PowerShell tab, runs Git Bash's `bash -lc 'bash ~/.insomnia.sh --login'`, completes
+   password + Duo there and leaves the tab open (the shared connection lasts up to 10 h; VPN/network loss
+   or laptop sleep ends it). Credentials are never typed into a chat.
+2. The agent checks `~/.insomnia.sh --check` **and** a real remote command
+   (`~/.insomnia.sh "hostname; squeue -u \$USER"`): "Master running" alone is not enough.
+3. The account also runs other projects' jobs: only touch jobs of this project.
 
 ## Rules we follow
 - **Login node:** only git, `sbatch`, `squeue` and reading files. Builds, downloads of large packages and
