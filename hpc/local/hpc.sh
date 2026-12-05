@@ -14,7 +14,7 @@
 # Code moves through GitHub, small text results are read in place over SSH. Large files
 # (models, image sets) should go through Globus (endpoint "Insomnia-CUIT"), per Columbia policy.
 set -euo pipefail
-REPO=/insomnia001/depts/edu/users/sl5925/gaussian-splat-ieor-2026
+REPO='/insomnia001/depts/edu/users/$USER/gaussian-splat-ieor-2026'   # $USER expands on the cluster
 INS=~/.insomnia.sh
 cmd=${1:-status}; shift || true
 

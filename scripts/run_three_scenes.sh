@@ -8,7 +8,8 @@
 #     rand_color  equal start + colour head (colour varies across each primitive, --color_uv)
 # Order = importance, so a partial run is still useful. Every run is skipped if finished and resumes
 # from its checkpoint if interrupted: just run the script again.
-#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] bash scripts/run_three_scenes.sh
+#   PY=/path/to/python [SCENES="lego chair ficus"] [SEEDS="0"] [BUDGETS="8000 32000"] [BACKEND=cuda] bash scripts/run_three_scenes.sh
+# BACKEND: tile-renderer kernels, triton (default) or cuda (hand-written, ~2x faster training; same results)
 # BUDGETS applies to our runs; the 3DGS baselines always include 8K and 32K (a few minutes each).
 # VARIANTS selects our variants; SKIP_KERBL=1 skips the 3DGS part (on Insomnia 3DGS runs as separate jobs,
 # hpc/kerbl_paper.sbatch; this script's 3DGS part is for the Windows laptop). Insomnia: hpc/three_scenes.sbatch
@@ -18,6 +19,7 @@ SCENES=${SCENES:-lego chair ficus}
 SEEDS=${SEEDS:-0}
 BUDGETS=${BUDGETS:-8000 32000}
 VARIANTS=${VARIANTS:-rand_color rand carve}
+BACKEND=${BACKEND:-triton}
 export PY
 
 ours() {   # scene variant budget seed
@@ -30,7 +32,7 @@ ours() {   # scene variant budget seed
     local out="output/three_scenes/${scene}_${variant}_$((budget / 1000))k_s${seed}"
     echo "== ours $scene $variant $budget seed $seed -> $out"
     "$PY" -W ignore train_factorized.py -s "data/nerf_synthetic/$scene" -w -r 2 --iterations 7000 \
-        --renderer tiles --backend triton --densify_until 2.143 --max_prims "$budget" --seed "$seed" \
+        --renderer tiles --backend "$BACKEND" --densify_until 2.143 --max_prims "$budget" --seed "$seed" \
         --resume $extra -m "$out" > /dev/null
 }
 
