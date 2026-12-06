@@ -1,0 +1,12 @@
+{
+  "gaussians": 220423,
+  "trainable_parameters": 13004957,
+  "params_per_gaussian": 59.0,
+  "model_MiB": 49.6099739074707,
+  "test_views": 200,
+  "render_ms_median": 2.834799997799564,
+  "render_fps": 352.7585723071196,
+  "width": 400,
+  "height": 400,
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU"
+}

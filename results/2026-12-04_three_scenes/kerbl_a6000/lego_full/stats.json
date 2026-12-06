@@ -1,0 +1,12 @@
+{
+  "gaussians": 221083,
+  "trainable_parameters": 13043897,
+  "params_per_gaussian": 59.0,
+  "model_MiB": 49.75851821899414,
+  "test_views": 200,
+  "render_ms_median": 2.1267039701342583,
+  "render_fps": 470.2111878489935,
+  "width": 400,
+  "height": 400,
+  "gpu": "NVIDIA RTX A6000"
+}

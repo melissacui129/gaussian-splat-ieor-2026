@@ -1,0 +1,1 @@
+Namespace(sh_degree=3, source_path='gaussian-splat-ieor-2026/data/nerf_synthetic/lego', model_path='gaussian-splat-ieor-2026/output/kerbl_melissa/lego_full', images='images', resolution=2, white_background=True, data_device='cuda', eval=True)

@@ -22,7 +22,10 @@ and makes every primitive start out as an ordinary 3D Gaussian; the attention le
 to bend / layer it.
 
 Colour: spherical harmonics (degree up to 3), evaluated per primitive at the viewing
-direction, exactly as in 3DGS.
+direction, exactly as in 3DGS. Optional (color_uv=True, 2026-12-04): a colour that also varies across
+the primitive's footprint, c_i(u, v) = SH_i(view) + h_i(u, v) @ Wc_i, where h_i is the hidden layer the
+q-network already computes and Wc_i ("cw", H x 3) starts at zero. A ray's colour inside a primitive is
+the density-weighted mean along its segment. Only the stage-2 tile renderer supports it.
 """
 import math
 import torch
@@ -30,7 +33,7 @@ import torch.nn as nn
 from utils.sh_utils import RGB2SH
 
 PER_PRIM = ["xyz", "rotation", "scaling", "opacity", "f_dc", "f_rest",
-            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]
+            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]      # + "cw" when color_uv
 
 
 def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
@@ -46,14 +49,23 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
-                 attention="exact", num_features=32, device="cuda"):
+                 attention="exact", num_features=32, device="cuda", color_uv=False):
         super().__init__()
+        self.color_uv = color_uv
         assert attention in ("exact", "performer")
         self.max_sh_degree = sh_degree
         self.active_sh_degree = 0
         self.d_qk, self.hidden, self.K = d_qk, hidden, num_z_bins
         self.attention = attention
         self.device = device
+        self.backend = "torch"            # "torch" or "triton" (fused kernels), see optical_depth()
+        self.kernel_precision = "ieee"    # "ieee" (fp32) or "tf32" matrix products in the kernels
+        # Minimum scale (world units). Training can collapse primitives into sheets thinner than float32
+        # can resolve at camera distance (e.g. 1e-6 at distance 4, where positions are only resolved to
+        # ~5e-7), which makes the sampled optical depth numerically unstable. train_factorized.py sets
+        # this to --min_scale_rel * scene extent (default 2e-4, ~1e-3 on Blender scenes: below one pixel's
+        # footprint at 800x800). 0 = no floor (models trained before 2026-12-04).
+        self.min_scale = 0.0
         self.p = {}                       # name -> nn.Parameter, all with leading dim N
         self.optimizer = None
         # depth grid in normalised units w_hat = w / (3 sw) in [-1, 1]
@@ -103,12 +115,15 @@ class LocalFactorizedModel(nn.Module):
             "kw2": torch.randn(N, H, D, device=dev) / math.sqrt(H),
             "kb2": torch.zeros(N, D, device=dev),
         }
+        if self.color_uv:
+            init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
         self._reset_stats(N)
 
     # ------------------------------------------------------------ properties
     def scales(self):
-        return torch.exp(self.p["scaling"])
+        s = torch.exp(self.p["scaling"])
+        return s.clamp_min(self.min_scale) if self.min_scale > 0 else s
 
     def opacities(self):
         return torch.sigmoid(self.p["opacity"])
@@ -172,6 +187,18 @@ class LocalFactorizedModel(nn.Module):
         num = (phiq * (k0 * (1 - a)[..., None] + k1 * a[..., None])).sum(-1)
         return num / denom.clamp_min(1e-20)
 
+    def optical_depth(self, prim, x, dt):
+        """tau = dt * sum_s sigma(x_s) for each (ray, primitive) pair; x (P,S,3), dt (P,).
+        backend "triton" uses the fused kernels in gaussian_renderer/factorized_kernels.py (exact attention
+        only; see docs/kernels.md); "torch" uses density() below. Both give the same values and gradients."""
+        if self.backend == "triton" and self.attention == "exact":
+            from gaussian_renderer.factorized_kernels import optical_depth_triton
+            rho = -torch.log1p(-self.opacities().clamp(max=0.999)).squeeze(-1)
+            return optical_depth_triton(prim, x, dt, self.p["xyz"], self.rotmats(), self.scales(), rho,
+                                        self.p["qw1"], self.p["qb1"], self.p["qw2"], self.p["qb2"],
+                                        self.k_grid(), self.prior, precision=self.kernel_precision)
+        return self.density(prim, x, self.k_grid()).sum(-1) * dt
+
     def density(self, idx, x_world, kg, R=None, s=None):
         """sigma for points x_world (P,S,3) belonging to primitives idx (P,)."""
         R = self.rotmats()[idx] if R is None else R[idx]                     # (P,3,3)
@@ -189,20 +216,41 @@ class LocalFactorizedModel(nn.Module):
     def _reset_stats(self, n):
         self.grad_accum = torch.zeros(n, device=self.device)
         self.hit_count = torch.zeros(n, device=self.device)
+        self.max_radii = torch.zeros(n, device=self.device)   # max screen half-size seen (px), as 3DGS max_radii2D
 
     @torch.no_grad()
-    def add_densification_stats(self, hit_idx):
+    def add_densification_stats(self, hit_idx, grad=None, radii=None):
+        """Accumulate the densification statistic for primitives hit in this step.
+        grad (N,): per-primitive gradient magnitude to accumulate (default: world-space |dL/dxyz|, the
+        Nov-28 rule). train_factorized.py passes the 3DGS-equivalent screen-space gradient instead, see
+        screen_space_grad(). radii (N,): screen half-size in pixels, for the 3DGS screen-size pruning."""
         if self.p["xyz"].grad is None:
             return
-        g = self.p["xyz"].grad.norm(dim=-1)
+        g = self.p["xyz"].grad.norm(dim=-1) if grad is None else grad
         seen = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         seen[hit_idx] = True
         self.grad_accum[seen] += g[seen]
         self.hit_count[seen] += 1
+        if radii is not None:
+            self.max_radii[seen] = torch.maximum(self.max_radii[seen], radii[seen])
+
+    @torch.no_grad()
+    def screen_space_grad(self, cam, pixel_fraction):
+        """3DGS-equivalent densification gradient: |dL/d(projected centre)| in NDC units, as the 3DGS
+        rasterizer reports for means2D. Moving the centre by delta along the camera's x axis moves its
+        pixel by fx*delta/z, so dL/dpix_x = (g . e_x) z / fx, and NDC = 2 pix / W gives dL/dndc_x =
+        dL/dpix_x * W / 2 (same for y). `pixel_fraction` = loss pixels / full-image pixels: our loss is
+        a mean over a patch, which makes gradients larger by 1/pixel_fraction than 3DGS's full-image mean,
+        so they are scaled back to keep 3DGS's threshold (0.0002) meaningful."""
+        g = self.p["xyz"].grad
+        z = (self.p["xyz"] @ cam.R + cam.T)[:, 2].clamp_min(1e-6)
+        gx = (g @ cam.R[:, 0]) * z / cam.fx * (cam.W / 2)
+        gy = (g @ cam.R[:, 1]) * z / cam.fy * (cam.H / 2)
+        return torch.sqrt(gx * gx + gy * gy) * pixel_fraction
 
     # ----------------------------------------------------------- optimizer
     def setup_optimizer(self, lrs: dict):
-        groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in PER_PRIM]
+        groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in self.p]
         self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
 
     def _replace_params(self, new: dict, keep_mask=None):
@@ -227,19 +275,26 @@ class LocalFactorizedModel(nn.Module):
 
     @torch.no_grad()
     def densify_and_prune(self, frac, max_prims, scene_extent, percent_dense=0.01,
-                          min_opacity=0.005, max_world_scale=None):
+                          min_opacity=0.005, max_world_scale=None, grad_threshold=None,
+                          max_screen_size=None):
         """
-        3DGS-style adaptive density control, adapted to a primitive budget:
-        - candidates: primitives in the top `frac` by average positional gradient
-        - clone small candidates, split large ones (2 children, scales / 1.6)
-        - never exceed `max_prims` (the project's point: few primitives)
-        - prune low-opacity (and optionally oversized) primitives
-        Children copy the parent's attention networks.
+        3DGS adaptive density control (GaussianModel.densify_and_prune in 3DGS), with a primitive budget:
+        - candidates: average densification gradient >= grad_threshold (3DGS rule, used when
+          grad_threshold is given), else the top `frac` by average gradient (Nov-28 rule)
+        - clone small candidates (max scale <= percent_dense * extent), split large ones into 2 children
+          sampled inside the parent with scales / 1.6; children copy the parent's attention networks
+        - never exceed `max_prims`: if more candidates qualify than fit, the ones with the largest
+          gradient are taken (the budget is the project's experimental variable, not part of 3DGS)
+        - prune: opacity < min_opacity; and, when given, world size > max_world_scale or screen
+          half-size > max_screen_size pixels (3DGS: 0.1 * extent and 20 px, after the first reset)
         """
         avg = self.grad_accum / self.hit_count.clamp_min(1)
         avg[self.hit_count == 0] = 0
-        n_cand = int(frac * self.N)
         room = max_prims - self.N
+        if grad_threshold is not None:
+            n_cand = int((avg >= grad_threshold).sum())
+        else:
+            n_cand = int(frac * self.N)
         if n_cand > 0 and room > 0 and (avg > 0).any():
             n_cand = min(n_cand, room)
             cand = torch.zeros(self.N, dtype=torch.bool, device=self.device)
@@ -249,7 +304,7 @@ class LocalFactorizedModel(nn.Module):
             clone, split = cand & ~big, cand & big
             new = {}
             # clones: exact copies
-            for n in PER_PRIM:
+            for n in self.p:
                 new[n] = [self.p[n].detach(), self.p[n].detach()[clone]]
             # splits: two children sampled inside the parent, parent removed below
             if split.any():
@@ -258,7 +313,7 @@ class LocalFactorizedModel(nn.Module):
                 R = self.rotmats()[si]
                 for _ in range(2):
                     off = torch.bmm(R, (torch.randn_like(s) * s)[..., None]).squeeze(-1)
-                    for n in PER_PRIM:
+                    for n in self.p:
                         v = self.p[n].detach()[si]
                         if n == "xyz":
                             v = v + off
@@ -271,17 +326,19 @@ class LocalFactorizedModel(nn.Module):
                                                  device=self.device)])
             self._replace_params(cat)
             self._prune(keep)
-        # pruning
+        # pruning (max_radii was reset for new rows by _replace_params -> recomputed below)
         keep = (self.opacities().squeeze(-1) > min_opacity)
         if max_world_scale is not None:
             keep &= self.scales().max(-1).values < max_world_scale
+        if max_screen_size is not None and self.max_radii.numel() == self.N:
+            keep &= self.max_radii <= max_screen_size
         if keep.sum() < self.N and keep.any():
             self._prune(keep)
         self._reset_stats(self.N)
 
     @torch.no_grad()
     def _prune(self, keep):
-        self._replace_params({n: self.p[n].detach()[keep] for n in PER_PRIM}, keep_mask=keep)
+        self._replace_params({n: self.p[n].detach()[keep] for n in self.p}, keep_mask=keep)
 
     @torch.no_grad()
     def reset_opacity(self, value=0.01):
@@ -301,8 +358,9 @@ class LocalFactorizedModel(nn.Module):
     def state(self):
         return {"p": {k: v.detach().cpu() for k, v in self.p.items()},
                 "active_sh_degree": self.active_sh_degree,
+                "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
-                               num_z_bins=self.K, attention=self.attention),
+                               num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv),
                 "omega": getattr(self, "omega", None)}
 
     @classmethod
@@ -310,6 +368,7 @@ class LocalFactorizedModel(nn.Module):
         m = cls(device=device, **st["config"])
         m.p = {k: nn.Parameter(v.to(device)) for k, v in st["p"].items()}
         m.active_sh_degree = st["active_sh_degree"]
+        m.min_scale = st.get("min_scale", 0.0)
         if st.get("omega") is not None:
             m.omega = st["omega"].to(device)
         m._reset_stats(m.N)

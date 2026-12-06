@@ -5,7 +5,7 @@ Import this before `scene` / `gaussian_renderer` when Kerbl's compiled CUDA exte
 The upstream package __init__ files import those extensions even though the v2 factorized
 model and its PyTorch renderer never use them. When an extension is missing we register a
 placeholder module whose attributes raise a clear error if anything actually calls them.
-When the real extensions are installed (e.g. on Insomnia) nothing is changed.
+When the real extensions are installed (e.g. on a Linux GPU machine) nothing is changed.
 """
 import importlib
 import sys
