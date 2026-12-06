@@ -20,10 +20,20 @@ from PIL import Image
 import factorized_compat  # noqa: F401  (lets this run without Kerbl's compiled CUDA extensions)
 from scene.dataset_readers import sceneLoadTypeCallbacks
 from scene.factorized_local import LocalFactorizedModel
-from gaussian_renderer.factorized_splat import Cam, render_block, render_image, TILE
+from gaussian_renderer.factorized_splat import Cam, render_block, render_image, TILE, _tile_rects
+from gaussian_renderer.factorized_tiles import prepare as prepare_tiles, render_tiles_triton
+
+
+def tile_renderer(backend):
+    """Stage-2 tile renderer for --renderer tiles: hand-written CUDA kernels (--backend cuda) or Triton."""
+    if backend == "cuda":
+        from gaussian_renderer.factorized_tiles_cuda import render_tiles_cuda
+        return render_tiles_cuda
+    return render_tiles_triton
 from utils.general_utils import get_expon_lr_func
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, ssim
+from utils.sh_utils import SH2RGB
 
 
 # ---------------------------------------------------------------- data
@@ -115,7 +125,8 @@ def carve_init(train, n_init, bound=1.5, n_samples=400_000, device="cuda"):
 
 # ---------------------------------------------------------------- eval
 @torch.no_grad()
-def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5):
+def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="patch", precision="ieee",
+             backend="triton"):
     from lpipsPyTorch.modules.lpips import LPIPS
     lp = LPIPS("vgg", "0.1").to(bg.device).eval()
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
@@ -123,7 +134,13 @@ def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5):
     agg = {"candidates": 0, "hits": 0, "truncated": 0, "rays": 0}
     for i, v in enumerate(views):
         torch.cuda.synchronize(); t = time.perf_counter()
-        img, st = render_image(model, v["cam"], bg, samples, max_hits)
+        if renderer == "tiles":
+            prep = prepare_tiles(model, v["cam"])
+            img = tile_renderer(backend)(*prep, v["cam"], bg, samples, 0.0, precision=precision)
+            st = {"candidates": int(prep[2][-1]) * TILE * TILE, "hits": 0, "truncated": 0,
+                  "rays": v["cam"].W * v["cam"].H}       # candidates = tile entries x pixels per tile
+        else:
+            img, st = render_image(model, v["cam"], bg, samples, max_hits)
         torch.cuda.synchronize(); times.append(time.perf_counter() - t)
         for k in agg:
             agg[k] += st[k]
@@ -176,25 +193,66 @@ def main():
     ap.add_argument("--rf_features", type=int, default=32, help="Performer random features")
     ap.add_argument("--sh_degree", type=int, default=3)
     ap.add_argument("--samples", type=int, default=8, help="samples per primitive segment")
+    ap.add_argument("--backend", choices=["torch", "triton", "cuda"], default="torch",
+                    help="optical depth: plain PyTorch or fused Triton kernels (docs/kernels.md); with "
+                         "--renderer tiles: triton or cuda (hand-written CUDA kernels, same results)")
+    ap.add_argument("--kernel_precision", choices=["ieee", "tf32"], default="ieee")
     ap.add_argument("--max_hits", type=int, default=64, help="max primitives composited per ray")
+    ap.add_argument("--renderer", choices=["patch", "tiles"], default="patch",
+                    help="patch: stage-1 renderer on a random patch per step; tiles: stage-2 fused tile "
+                         "renderer on the full image per step, as 3DGS (docs/kernels.md section 7)")
     ap.add_argument("--patch_tiles", type=int, default=4, help="training patch = N x N tiles of 16px")
     ap.add_argument("--lambda_dssim", type=float, default=0.2)
+    # Training recipe. Defaults follow the paper-era 3DGS code (arguments/__init__.py, train.py at 414b553)
+    # unless noted; the Nov-28 v2 recipe is: --densify_rule topfrac --densify_interval 250
+    # --densify_until 0.6 --init carve --opacity_lr 0.025 --opacity_reset_interval 0
+    ap.add_argument("--densify_rule", choices=["threshold", "topfrac"], default="threshold",
+                    help="threshold: 3DGS rule on the screen-space gradient; topfrac: Nov-28 rule")
+    ap.add_argument("--densify_grad_threshold", type=float, default=0.0002)
+    ap.add_argument("--densify_frac", type=float, default=0.05, help="topfrac rule only")
     ap.add_argument("--densify_from", type=int, default=500)
-    ap.add_argument("--densify_until", type=float, default=0.6, help="fraction of iterations")
-    ap.add_argument("--densify_interval", type=int, default=250)
-    ap.add_argument("--densify_frac", type=float, default=0.05)
+    ap.add_argument("--densify_until", type=float, default=0.5,
+                    help="fraction of iterations (3DGS: 15K of 30K)")
+    ap.add_argument("--densify_interval", type=int, default=100)
     ap.add_argument("--opacity_reset_interval", type=int, default=3000, help="0 disables")
-    ap.add_argument("--attn_lr", type=float, default=2e-3)
+    ap.add_argument("--max_screen_size", type=float, default=0,
+                    help="prune primitives larger than this many pixels (half-size) after the first "
+                         "opacity reset; 0 = off. 3DGS sets 20 but resets its screen-size statistic just "
+                         "before pruning, so in 3DGS this rule never fires; off reproduces that")
+    ap.add_argument("--init", choices=["random", "carve"], default="random",
+                    help="Blender scenes: random points in [-1.3, 1.3]^3 as 3DGS, or space carving")
+    ap.add_argument("--opacity_lr", type=float, default=0.05)
+    ap.add_argument("--min_scale_rel", type=float, default=2e-4,
+                    help="floor on primitive scales, as a fraction of the scene extent (numerical stability "
+                         "of very thin primitives; see LocalFactorizedModel.min_scale). 0 disables")
+    ap.add_argument("--attn_lr", type=float, default=2e-3, help="q/k networks (no 3DGS equivalent)")
+    ap.add_argument("--color_uv", action="store_true",
+                    help="colour head: colour also varies across each primitive, SH + h(u,v) @ Wc "
+                         "(LocalFactorizedModel); tiles renderer only")
+    ap.add_argument("--color_lr", type=float, default=2.5e-3, help="colour head Wc (3DGS f_dc rate)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--checkpoint_every", type=int, default=500,
+                    help="save <model_path>/checkpoint.pt every k iterations (0 = never); removed once the "
+                         "run has finished and been evaluated")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <model_path>/checkpoint.pt if it exists (same arguments expected)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
     os.makedirs(args.model_path, exist_ok=True)
-    logf = open(os.path.join(args.model_path, "log.txt"), "w")
+    ckpt_path = os.path.join(args.model_path, "checkpoint.pt")
+    if args.resume and not os.path.exists(ckpt_path) and os.path.exists(os.path.join(args.model_path, "metrics.json")):
+        print(f"--resume: {args.model_path} has already finished (metrics.json, no checkpoint); skipping")
+        return
+    ckpt = torch.load(ckpt_path, weights_only=False) if args.resume and os.path.exists(ckpt_path) else None
+    logf = open(os.path.join(args.model_path, "log.txt"), "a" if ckpt is not None else "w")
     def log(*a):
         s = " ".join(str(x) for x in a); print(s, flush=True); logf.write(s + "\n"); logf.flush()
+    if ckpt is not None:
+        log(f"=== resuming from {ckpt_path} at iteration {ckpt['iteration']} "
+            f"({ckpt['train_seconds'] / 60:.1f} min of training so far) ===")
     log("args:", json.dumps(vars(args)))
 
     info, train, test, blender = load_views(args.source, args.white_background, args.resolution, dev)
@@ -203,9 +261,20 @@ def main():
     bg = torch.tensor([1.0, 1, 1] if args.white_background else [0.0, 0, 0], device=dev)
     log(f"train views {len(train)}, test views {len(test)}, {train[0]['cam'].W}x{train[0]['cam'].H}, extent {extent:.3f}")
 
+    if args.backend == "cuda" and args.renderer != "tiles":
+        raise SystemExit("--backend cuda needs --renderer tiles")
+    if args.color_uv and (args.renderer != "tiles" or args.attention != "exact"):
+        raise SystemExit("--color_uv needs --renderer tiles and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
-                                 args.attention, args.rf_features, dev)
-    if blender and train[0]["mask"] is not None:
+                                 args.attention, args.rf_features, dev, color_uv=args.color_uv)
+    model.backend, model.kernel_precision = args.backend, args.kernel_precision
+    model.min_scale = args.min_scale_rel * extent
+    if blender and args.init == "random":
+        # as 3DGS readNerfSyntheticInfo: uniform points in [-1.3, 1.3]^3, near-grey colour (SH ~ 0)
+        xyz = torch.rand(args.init_prims, 3) * 2.6 - 1.3
+        rgb = SH2RGB(torch.rand(args.init_prims, 3) / 255.0)
+        log(f"init: {xyz.shape[0]} random points (3DGS Blender init)")
+    elif blender and train[0]["mask"] is not None:
         xyz, rgb = carve_init(train, args.init_prims, device=dev)
         log(f"init: {xyz.shape[0]} points from space carving")
     else:
@@ -217,16 +286,50 @@ def main():
     model.init_from_points(xyz, rgb)
 
     xyz_lr = get_expon_lr_func(1.6e-4 * extent, 1.6e-6 * extent, max_steps=args.iterations)
-    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": 2.5e-2,
+    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
-    model.setup_optimizer(lrs)
+    lrs["cw"] = args.color_lr
+
+    start_it, ema, prior_seconds = 1, None, 0.0
+    if ckpt is not None:
+        # replace the freshly initialised model by the saved one; restore Adam moments, the densification
+        # statistics and every random generator, so the run continues as if it had never stopped
+        # (up to the non-deterministic order of float atomics in the tile kernels)
+        model = LocalFactorizedModel.from_state(ckpt["model"], device=dev)
+        model.backend, model.kernel_precision = args.backend, args.kernel_precision
+        model.setup_optimizer(lrs)
+        for g in model.optimizer.param_groups:
+            st = ckpt["adam"].get(g["name"])
+            if st is not None:
+                model.optimizer.state[g["params"][0]] = {k: v.to(dev) if k != "step" else v for k, v in st.items()}
+        for k in ("grad_accum", "hit_count", "max_radii"):
+            setattr(model, k, ckpt["stats"][k].to(dev))
+        random.setstate(ckpt["rng"]["python"]); np.random.set_state(ckpt["rng"]["numpy"])
+        torch.set_rng_state(ckpt["rng"]["torch"]); torch.cuda.set_rng_state(ckpt["rng"]["cuda"])
+        start_it, ema, prior_seconds = ckpt["iteration"] + 1, ckpt["ema"], ckpt["train_seconds"]
+        del ckpt
+    else:
+        model.setup_optimizer(lrs)
+
+    def save_checkpoint(it):
+        """Everything needed to continue training after iteration `it` (written atomically)."""
+        adam = {g["name"]: {k: (v.detach().cpu() if torch.is_tensor(v) else v)
+                            for k, v in model.optimizer.state.get(g["params"][0], {}).items()}
+                for g in model.optimizer.param_groups}
+        tmp = ckpt_path + ".tmp"
+        torch.save({"iteration": it, "ema": ema, "train_seconds": time.perf_counter() - t_start,
+                    "model": model.state(), "adam": adam,
+                    "stats": {k: getattr(model, k).cpu() for k in ("grad_accum", "hit_count", "max_radii")},
+                    "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
+                            "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state()},
+                    "args": vars(args)}, tmp)
+        os.replace(tmp, ckpt_path)
 
     densify_until = int(args.densify_until * args.iterations)
     torch.cuda.reset_peak_memory_stats()
-    t_start = time.perf_counter()
-    ema = None
-    for it in range(1, args.iterations + 1):
+    t_start = time.perf_counter() - prior_seconds      # train_minutes counts time before a resume too
+    for it in range(start_it, args.iterations + 1):
         for g in model.optimizer.param_groups:
             if g["name"] == "xyz":
                 g["lr"] = xyz_lr(it)
@@ -235,43 +338,77 @@ def main():
 
         v = random.choice(train)
         c = v["cam"]
-        ntx, nty = math.ceil(c.W / TILE), math.ceil(c.H / TILE)
-        p = min(args.patch_tiles, ntx, nty)
-        tx, ty = random.randint(0, ntx - p), random.randint(0, nty - p)
-        img, st = render_block(model, c, (tx, tx + p - 1, ty, ty + p - 1), bg,
-                               args.samples, args.max_hits, cull=True, train=True)
-        gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
+        if args.renderer == "tiles":
+            # full image, as 3DGS; a random global offset of the 8 sample positions per step plays the
+            # role of the stratified jitter of the patch renderer
+            prep = prepare_tiles(model, c)
+            out = tile_renderer(args.backend)(*prep, c, bg, args.samples, random.uniform(-0.5, 0.5),
+                                              precision=args.kernel_precision)
+            img = out.permute(1, 2, 0)
+            gt = v["img"].float() / 255.0
+            with torch.no_grad():
+                st = {"hit_prims": torch.unique(prep[1]), "radii": prep[0]["radii"],
+                      "hits": int(prep[2][-1]) * TILE * TILE, "rays": c.W * c.H}
+        else:
+            ntx, nty = math.ceil(c.W / TILE), math.ceil(c.H / TILE)
+            p = min(args.patch_tiles, ntx, nty)
+            tx, ty = random.randint(0, ntx - p), random.randint(0, nty - p)
+            img, st = render_block(model, c, (tx, tx + p - 1, ty, ty + p - 1), bg,
+                                   args.samples, args.max_hits, cull=True, train=True)
+            gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
         pred, gtp = img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]
         loss = (1 - args.lambda_dssim) * l1_loss(pred, gtp) + args.lambda_dssim * (1 - ssim(pred, gtp))
         model.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        model.add_densification_stats(st["hit_prims"])
+        if it < densify_until:
+            if args.densify_rule == "threshold":
+                # 3DGS statistic: screen-space gradient, rescaled from our patch-mean loss to a full-image mean
+                frac = (img.shape[0] * img.shape[1]) / (c.W * c.H)
+                model.add_densification_stats(st["hit_prims"], model.screen_space_grad(c, frac), st["radii"])
+            else:
+                model.add_densification_stats(st["hit_prims"], radii=st["radii"])
         model.optimizer.step()
 
-        if args.densify_from <= it <= densify_until and it % args.densify_interval == 0:
+        # 3DGS schedule (train.py): densify every interval after densify_from, until densify_until;
+        # world-size (and optional screen-size) pruning only after the first opacity reset
+        if it < densify_until and it > args.densify_from and it % args.densify_interval == 0:
             n_before = model.N
-            big = 0.1 * extent if (args.opacity_reset_interval and it > args.opacity_reset_interval) else None
-            model.densify_and_prune(args.densify_frac, args.max_prims, extent, max_world_scale=big)
-            log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
-        if args.opacity_reset_interval and it % args.opacity_reset_interval == 0 and it <= densify_until:
+            late = bool(args.opacity_reset_interval) and it > args.opacity_reset_interval
+            model.densify_and_prune(args.densify_frac, args.max_prims, extent,
+                                    max_world_scale=0.1 * extent if late else None,
+                                    grad_threshold=args.densify_grad_threshold
+                                    if args.densify_rule == "threshold" else None,
+                                    max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None)
+            if it % 500 == 0 or model.N != n_before:
+                log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
+        if it < densify_until and args.opacity_reset_interval and (
+                it % args.opacity_reset_interval == 0 or (args.white_background and it == args.densify_from)):
             model.reset_opacity()
 
         ema = loss.item() if ema is None else 0.95 * ema + 0.05 * loss.item()
         if it % 100 == 0 or it == 1:
-            log(f"[{it}/{args.iterations}] loss {ema:.4f} | prims {model.N} | hits/px "
+            log(f"[{it}/{args.iterations}] loss {ema:.4f} | prims {model.N} | "
+                f"{'cand' if args.renderer == 'tiles' else 'hits'}/px "
                 f"{st['hits'] / st['rays']:.1f} | sh {model.active_sh_degree} | "
                 f"{(time.perf_counter() - t_start) / 60:.1f} min")
+        if args.checkpoint_every and (it % args.checkpoint_every == 0 or it == args.iterations):
+            save_checkpoint(it)
 
     train_min = (time.perf_counter() - t_start) / 60
     peak_mib = torch.cuda.max_memory_allocated() / 2 ** 20
     torch.save(model.state(), os.path.join(args.model_path, "model.pt"))
 
-    diff = verify_culling(model, test[0], bg, args.samples)
-    log(f"culling check: max |culled - brute force| = {diff:.2e}")
+    if args.renderer == "patch":
+        diff = verify_culling(model, test[0], bg, args.samples)
+        log(f"culling check: max |culled - brute force| = {diff:.2e}")
+    else:
+        diff = None      # the tile kernels are checked against their reference in tests/test_tiles.py
 
-    res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits)
+    res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits,
+                   renderer=args.renderer, precision=args.kernel_precision, backend=args.backend)
     n_params = model.num_params()
-    res.update(method=f"Factorized v2 ({args.attention})", scene=os.path.basename(args.source.rstrip("/\\")),
+    res.update(method=f"Factorized v2 ({args.attention}{', colour head' if args.color_uv else ''})",
+               init=args.init, init_prims=args.init_prims, max_prims=args.max_prims, seed=args.seed, backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
                primitives=model.N, trainable_parameters=n_params,
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
@@ -280,6 +417,8 @@ def main():
     with open(os.path.join(args.model_path, "metrics.json"), "w") as f:
         json.dump(res, f, indent=2)
     log(json.dumps(res, indent=2))
+    if os.path.exists(ckpt_path):
+        os.remove(ckpt_path)          # finished and evaluated: model.pt + metrics.json are the result
 
 
 if __name__ == "__main__":
