@@ -217,6 +217,10 @@ def main():
     ap.add_argument("--relocate_frac", type=float, default=0.0,
                     help="at a full budget, remove up to this fraction of the lowest-opacity primitives at each "
                          "densification step to make room for the highest-gradient candidates (not in 3DGS)")
+    ap.add_argument("--relocate_gap", type=int, default=0,
+                    help="no relocation for this many iterations after an opacity reset (scaled by "
+                         "--schedule_scale): right after a reset every opacity is ~0.01, so 'lowest opacity' "
+                         "would pick nearly arbitrary primitives. 0: relocate at every densification step")
     ap.add_argument("--opacity_reset_interval", type=int, default=3000, help="0 disables")
     ap.add_argument("--max_screen_size", type=float, default=0,
                     help="prune primitives larger than this many pixels (half-size) after the first "
@@ -255,6 +259,7 @@ def main():
         args.densify_interval = max(1, round(args.densify_interval * args.schedule_scale))
         if args.opacity_reset_interval:
             args.opacity_reset_interval = max(1, round(args.opacity_reset_interval * args.schedule_scale))
+        args.relocate_gap = round(args.relocate_gap * args.schedule_scale)
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
@@ -348,6 +353,18 @@ def main():
         os.replace(tmp, ckpt_path)
 
     densify_until = int(args.densify_until * args.iterations)
+
+    def relocate_allowed(it):
+        """False within --relocate_gap iterations after the last opacity reset before `it` (resets happen
+        after the densification step of their iteration, at densify_from with a white background and at
+        multiples of opacity_reset_interval)."""
+        if not args.relocate_gap or not args.opacity_reset_interval:
+            return True
+        resets = [(it - 1) // args.opacity_reset_interval * args.opacity_reset_interval]
+        if args.white_background and it > args.densify_from:
+            resets.append(args.densify_from)
+        last = max(r for r in resets)
+        return last <= 0 or it - last >= args.relocate_gap
     sh_every = max(1, round(1000 * args.schedule_scale))      # 3DGS raises the SH degree every 1000 its
     torch.cuda.reset_peak_memory_stats()
     t_start = time.perf_counter() - prior_seconds      # train_minutes counts time before a resume too
@@ -401,7 +418,7 @@ def main():
                                     grad_threshold=args.densify_grad_threshold
                                     if args.densify_rule == "threshold" else None,
                                     max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None,
-                                    relocate_frac=args.relocate_frac)
+                                    relocate_frac=args.relocate_frac if relocate_allowed(it) else 0.0)
             if it % 500 == 0 or model.N != n_before:
                 log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
         if it < densify_until and args.opacity_reset_interval and (
