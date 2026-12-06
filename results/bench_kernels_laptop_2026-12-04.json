@@ -1,0 +1,86 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU",
+  "primitives": 7425,
+  "checks": {
+    "triton-ieee": {
+      "max_pixel_diff": 3.7550926208496094e-06,
+      "max_rel_grad_diff": 1.456264089938486e-05,
+      "worst_param": "kw2"
+    },
+    "triton-tf32": {
+      "max_pixel_diff": 0.001136481761932373,
+      "max_rel_grad_diff": 0.002423155354335904,
+      "worst_param": "rotation"
+    }
+  },
+  "timing": {
+    "400px torch-ieee": {
+      "train_step_patch64": {
+        "ms": 239.86726665558913,
+        "peak_MiB": 2463.26171875
+      },
+      "train_step_full_image": {
+        "error": "out of memory"
+      },
+      "render_full_image": {
+        "ms": 1102.3741499520838,
+        "peak_MiB": 1090.49755859375
+      }
+    },
+    "400px triton-ieee": {
+      "train_step_patch64": {
+        "ms": 104.24849996343255,
+        "peak_MiB": 857.51904296875
+      },
+      "train_step_full_image": {
+        "ms": 7992.923300014809,
+        "peak_MiB": 7283.9169921875
+      },
+      "render_full_image": {
+        "ms": 754.2281999485567,
+        "peak_MiB": 844.9384765625
+      }
+    },
+    "400px triton-tf32": {
+      "train_step_patch64": {
+        "ms": 101.82006664884587,
+        "peak_MiB": 857.51904296875
+      },
+      "train_step_full_image": {
+        "ms": 6957.764700055122,
+        "peak_MiB": 7283.9169921875
+      },
+      "render_full_image": {
+        "ms": 793.9356500282884,
+        "peak_MiB": 844.9384765625
+      }
+    },
+    "800px torch-ieee": {
+      "train_step_full_image": {
+        "error": "out of memory"
+      },
+      "render_full_image": {
+        "ms": 7340.702450019307,
+        "peak_MiB": 2715.57275390625
+      }
+    },
+    "800px triton-ieee": {
+      "train_step_full_image": {
+        "error": "out of memory"
+      },
+      "render_full_image": {
+        "ms": 2224.3827499914914,
+        "peak_MiB": 2035.9130859375
+      }
+    },
+    "800px triton-tf32": {
+      "train_step_full_image": {
+        "error": "out of memory"
+      },
+      "render_full_image": {
+        "ms": 2156.8475000094622,
+        "peak_MiB": 2035.9130859375
+      }
+    }
+  }
+}

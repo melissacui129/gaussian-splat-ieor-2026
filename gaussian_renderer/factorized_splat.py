@@ -46,27 +46,34 @@ class Cam:
 
 @torch.no_grad()
 def _tile_rects(model, cam, near=0.01):
-    """Conservative screen-space tile rectangle of every primitive (or None if behind)."""
-    xyz = model.p["xyz"]
-    pc = xyz @ cam.R + cam.T                                   # world -> camera: R^T x + T
-    z = pc[:, 2]
-    r = 3.0 * model.scales().norm(dim=-1)                       # bounding-sphere radius
-    vis = z + r > near
-    zr = (z - r).clamp_min(1e-6)
-    cx = cam.fx * pc[:, 0] / z.clamp_min(1e-6) + cam.W / 2
-    cy = cam.fy * pc[:, 1] / z.clamp_min(1e-6) + cam.H / 2
-    rx = cam.fx * r / zr
-    ry = cam.fy * r / zr
-    straddle = (z - r) <= near                                  # sphere crosses near plane: whole screen
-    x0 = torch.where(straddle, torch.zeros_like(cx), cx - rx)
-    x1 = torch.where(straddle, torch.full_like(cx, cam.W), cx + rx)
-    y0 = torch.where(straddle, torch.zeros_like(cy), cy - ry)
-    y1 = torch.where(straddle, torch.full_like(cy, cam.H), cy + ry)
+    """Screen-space tile rectangle of every primitive's box |u|,|v|,|w| <= 3s.
+    The 8 box corners are projected and their pixel bounding box is taken: for a box entirely in front
+    of the camera this is the exact (tightest) screen rectangle, since a projected box is the convex
+    hull of its projected corners. A box crossing the near plane gets the whole screen (conservative);
+    a box entirely behind it is invisible. (Before 2026-12-04 a projected bounding sphere was used,
+    which is much looser for flat primitives.)"""
+    signs = torch.tensor([[i, j, k] for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)],
+                         dtype=torch.float32, device=model.p["xyz"].device)            # (8,3)
+    half = 3.0 * model.scales()                                                         # (N,3)
+    corners = model.p["xyz"][:, None, :] + torch.einsum(
+        "nij,nkj->nki", model.rotmats(), signs[None, :, :] * half[:, None, :])          # (N,8,3)
+    pc = corners @ cam.R + cam.T                                 # world -> camera: R^T x + T
+    z = pc[..., 2]
+    vis = (z > near).any(1)
+    straddle = (z <= near).any(1)                                # crosses the near plane: whole screen
+    zc = z.clamp_min(near)
+    px = cam.fx * pc[..., 0] / zc + cam.W / 2
+    py = cam.fy * pc[..., 1] / zc + cam.H / 2
+    x0 = torch.where(straddle, torch.zeros_like(px[:, 0]), px.amin(1))
+    x1 = torch.where(straddle, torch.full_like(px[:, 0], cam.W), px.amax(1))
+    y0 = torch.where(straddle, torch.zeros_like(py[:, 0]), py.amin(1))
+    y1 = torch.where(straddle, torch.full_like(py[:, 0], cam.H), py.amax(1))
     tx0 = (x0 / TILE).floor().clamp(min=-1, max=1e6).long()
     tx1 = (x1 / TILE).floor().clamp(min=-1, max=1e6).long()
     ty0 = (y0 / TILE).floor().clamp(min=-1, max=1e6).long()
     ty1 = (y1 / TILE).floor().clamp(min=-1, max=1e6).long()
-    return vis, tx0, tx1, ty0, ty1
+    radius = torch.where(vis, 0.5 * torch.maximum(x1 - x0, y1 - y0), torch.zeros_like(x0))  # px, for pruning
+    return vis, tx0, tx1, ty0, ty1, radius
 
 
 @torch.no_grad()
@@ -87,7 +94,7 @@ def _candidates(model, cam, rect, cull=True):
         prim = torch.arange(model.N, device=dev).repeat(n_rays)
         return gx, gy, ray, prim
 
-    vis, tx0, tx1, ty0, ty1 = _tile_rects(model, cam)
+    vis, tx0, tx1, ty0, ty1, _ = _tile_rects(model, cam)
     # clip each primitive's tile rect to the requested rect
     tx0, tx1 = tx0.clamp(min=TX0), tx1.clamp(max=TX1)
     ty0, ty1 = ty0.clamp(min=TY0), ty1.clamp(max=TY1)
@@ -163,9 +170,8 @@ def render_block(model, cam, rect, bg, samples=8, max_hits=64, cull=True, train=
         x = o[ray][:, None, :] + tt[..., None] * d[ray][:, None, :]     # (P,S,3)
         dt = (t1 - t0) / samples
 
-    kg = model.k_grid()
-    sigma = model.density(prim, x, kg)                                   # (P,S)
-    alpha = (1 - torch.exp(-(sigma.sum(-1) * dt))).clamp(max=0.999)      # (P,)
+    tau = model.optical_depth(prim, x, dt)                               # (P,) torch or fused Triton
+    alpha = (1 - torch.exp(-tau)).clamp(max=0.999)                       # (P,)
 
     # view-dependent colour (spherical harmonics), as in 3DGS
     feats = torch.cat([model.p["f_dc"], model.p["f_rest"]], 1)[prim].transpose(1, 2)  # (P,3,16)
@@ -191,6 +197,8 @@ def render_block(model, cam, rect, bg, samples=8, max_hits=64, cull=True, train=
     Hb = int(gy.max() - gy.min() + 1)
     Wb = int(gx.max() - gx.min() + 1)
     stats["hit_prims"] = prim
+    if train:
+        stats["radii"] = _tile_rects(model, cam)[5]          # screen half-size (px) of every primitive
     return color.reshape(Hb, Wb, 3), stats
 
 
