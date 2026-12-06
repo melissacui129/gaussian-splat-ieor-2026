@@ -51,6 +51,29 @@ def random_scene(N=300, seed=0, color_uv=False, **size):
     return m, cam
 
 
+def parallel_axis_scene(seed=0):
+    """Regression scene for the --profile NaN (worklog 2026-12-06): primitive 0 sits at the image centre
+    with its local u axis perpendicular to the ray of pixel (0, 0) and beta near 8. The padding rows of
+    pgrad_kernel use that ray, which misses the box: the slab test puts the sample ~1e9 box widths out,
+    where r^beta overflows to inf. The kernel must give finite gradients (it used to give 0 * inf = NaN)."""
+    m, cam = random_scene(seed=seed, color_uv=True, profile=True)
+    R = cam.R.double().cpu()
+    d = R @ torch.tensor([(0.5 - cam.W / 2) / cam.fx, (0.5 - cam.H / 2) / cam.fy, 1.0], dtype=torch.float64)
+    d = d / d.norm()
+    a0 = torch.linalg.cross(d, torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)); a0 = a0 / a0.norm()
+    a1 = d - (d @ a0) * a0; a1 = a1 / a1.norm()
+    M = torch.stack([a0, a1, torch.linalg.cross(a0, a1)], 1)        # columns: local axes in world space
+    w = 0.5 * math.sqrt(max(1.0 + M.trace().item(), 1e-12))          # rotation matrix -> quaternion (w,x,y,z)
+    q = torch.tensor([w, (M[2, 1] - M[1, 2]) / (4 * w), (M[0, 2] - M[2, 0]) / (4 * w), (M[1, 0] - M[0, 1]) / (4 * w)])
+    with torch.no_grad():
+        m.p["xyz"][0] = 0.0
+        m.p["rotation"][0] = q.float()
+        m.p["scaling"][0] = math.log(0.1)
+        m.p["opacity"][0] = 3.0
+        m.p["profile"][0] = 8.0                                       # beta = 1 + 7 sigmoid(8 - log 6) ~ 7.97
+    return m, cam
+
+
 def trained_scene(path):
     import train_factorized as tf
     m = LocalFactorizedModel.from_state(torch.load(path, weights_only=False))
@@ -87,6 +110,8 @@ def compare(m, cam, label, jitter=0.0, rules=True):
         prep = prepare(m, cam)
         img_t = fn(*prep, cam, bg, 8, jitter, precision="ieee")
         g_t = grads_of(m, img_t, upstream)
+        bad = [k for k, g in g_t.items() if not torch.isfinite(g).all()]
+        assert not bad, (name, "non-finite gradients", bad)
         d = (img_t - img_r).abs().amax(0)
         pix = d.max().item()
         n_off = int((d > 1e-4).sum())
@@ -125,6 +150,8 @@ if __name__ == "__main__":
         m, cam = random_scene(seed=seed, color_uv=True, profile=True)
         compare(m, cam, f"random scene {seed}, colour head, learnable profile, strict", rules=False)
         compare(m, cam, f"random scene {seed}, colour head, learnable profile, 3DGS rules")
+    m, cam = parallel_axis_scene()   # regression: padding rows with an axis-parallel miss ray (NaN before 2026-12-06)
+    compare(m, cam, "learnable profile, axis perpendicular to the pixel (0, 0) ray, strict", rules=False)
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         m, cam = trained_scene(sys.argv[1])
         # Only with the 3DGS rules: without the early stop, transmittance through an opaque trained scene

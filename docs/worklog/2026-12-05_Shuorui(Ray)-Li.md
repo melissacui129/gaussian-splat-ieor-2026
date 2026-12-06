@@ -22,13 +22,18 @@ Decisions from the discussion today:
 | model | colour head on (current best) | same |
 
 `--schedule_scale s` multiplies densify_from (500 → 214), densify_interval (100 → 43), the opacity
-reset interval (3000 → 1286) and the SH-degree step (every 1000 → 429). Densification stops at
-2,143 (`--densify_until 2.143`, i.e. 5000 × 3/7).
+reset interval (3000 → 1286) and the SH-degree step (every 1000 → 429). `--densify_until` is a fraction of
+the iterations: 2.143 (= 15000 / 7000, as in the full 7K runs and in 3DGS at 7K, whose densification would
+stop at 15K) means densification and opacity resets (at 214, 1286, 2572) continue to the end of the run.
 
 Why not a lower resolution: at 200×200 a run is only 1.2–1.4× faster, because the tile renderer's work
 scales with primitive–tile overlaps, which do not shrink much. Running two jobs at once on the laptop
 gives no speed-up either (the GPU is the bottleneck), and the GPU throttles at 85–87 °C, so times vary
 by about ±30%.
+
+Never run two trainings on the laptop GPU at the same time: on Dec 5 a diagnostic run next to the queue
+filled the 8 GB of GPU memory and both slowed down by ~70× (reloc chair 1K took 564 min instead of ~8;
+its PSNR is fine, its train time is not usable).
 
 Rule of thumb for reading the table: with one seed, a single (scene, budget) difference below ~0.7 dB is
 noise; a change counts as an improvement only if it wins on most of the 12 pairs.
@@ -75,7 +80,58 @@ densification grow to the budget (the 3DGS way, with a cap).
 | reloc | `--relocate_frac 0.02` |
 | s4 | `--samples 4` |
 | grow | `--init_prims budget/4` |
+| reloc_gap | `--relocate_frac 0.02 --relocate_gap 500` |
 
 ## 4. Results
 
-(filled in as the runs finish)
+Full per-run table: `python scripts/fast_table.py` (outputs in `output/fast/<variant>/`).
+
+### 4a. Smaller networks (h8_k16) vs baseline
+
+| | baseline | h8_k16 |
+|---|---|---|
+| parameters per primitive | 731 | 267 (2.7× fewer) |
+| mean PSNR difference over 12 pairs | – | +0.05 dB (8/12 better) |
+| largest differences | – | lego 4K +0.47, ficus 4K −0.38 (both within the ~0.7 dB noise) |
+| train time per run | 4.7–13.8 min | 2.4–6.4 min |
+| render time per view | 25–88 ms | 13–50 ms |
+
+Same quality with 2.7× fewer parameters per primitive and about 2× faster training and rendering.
+Caveat on the times: part of the baseline grid ran while the CUDA tests were compiling and running on
+the same GPU, so its times are inflated somewhat. The PSNR is not affected.
+
+### 4b. Learnable 2D profile (provisional)
+
+Mean +0.11 dB over the 12 pairs, 9/12 better (largest: lego 4K +0.82, ficus 4K −0.51); +1 parameter per
+primitive. Median β ends between 2.0 and 3.3 (flatter than a Gaussian), 10th percentile ~1.5.
+**Bug found:** 6 of the 12 runs end with 1–4 primitives whose position, rotation, in-plane scales,
+higher SH coefficients and β are NaN (none in any baseline or h8_k16 run). NaN primitives do not render, so
+the PSNRs stand, but the result is provisional until the cause is fixed and the grid re-run. Ruled out: an
+overflow of r^β on rays that miss the box (only composited pairs reach the gradient kernel; a test scene
+built for that case gives finite gradients). Next: a run that stops at the first non-finite gradient.
+**Update (Dec 6):** cause found and fixed (padding rows of `pgrad_kernel`, 0·inf); see worklog 2026-12-06,
+section 3. The grid is re-run as `profile_fix`.
+
+### 4c. Relocation (`--relocate_frac 0.02`)
+
+| | chair | ficus | lego |
+|---|---|---|---|
+| 1K | −0.85 | −0.15 | −2.18 |
+| 2K | +0.82 | +0.46 | +0.08 |
+| 4K | +0.38 | +0.44 | +0.94 |
+| 8K | +0.35 | +0.41 | +0.42 |
+
+(PSNR difference to baseline.) At 2K–8K all 9 pairs are better (mean +0.48 dB); at 1K all 3 are worse.
+Likely cause: relocation removes the lowest-opacity primitives, but right after an opacity reset (214, 1286,
+2572) every opacity is ~0.01, so the choice is arbitrary; with 1K primitives, 20 arbitrary removals per step
+hurt most (lego 1K: the loss rises after the reset at 2572, while the baseline's keeps falling).
+`--relocate_gap 500` (214 at the fast schedule) suspends relocation after each reset; variant `reloc_gap`.
+
+### Status at the pause (Dec 5, 18:40)
+
+The laptop was needed for other work, so the queue was stopped (the user chose to resume on the laptop
+rather than move to Insomnia, which would need a baseline re-run there to keep timings same-hardware).
+Done: baseline, h8_k16, profile, reloc (12/12 each), s4 11/12. Left: s4 ficus 8K, grow (12), the NaN
+diagnostic for --profile, reloc_gap (12), about 3.5 h. Two runs (s4 ficus 8K, grow lego 1K) had failed
+just before the pause because Windows' `vswhere.exe` crashed at start-up (0xC0000142, a transient system
+error, not our code); they re-run on resume. Resume: `scripts/fast_resume_2026-12-05.sh`.

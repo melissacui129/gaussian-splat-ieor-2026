@@ -427,12 +427,16 @@ __global__ void __launch_bounds__(NT) pgrad_kernel(
             float ghu, ghv;
             if (!gr.beta) {       // Gaussian profile
                 ghu = -9.f * hu * g * gg; ghv = -9.f * hv * g * gg;
-            } else {      // dg/dr2 = -4.5 g (beta / 2) e / r2 (0 below the clamp); dg/dbeta = -4.5 g e ln(r2) / 2
+            } else if (g * gg != 0.f) {   // dg/dr2 = -4.5 g (beta / 2) e / r2 (0 below the clamp); dg/dbeta = -4.5 g e ln(r2) / 2
+                // Only when the weight g gg is nonzero: on padding rows and rays that miss the box a sample can
+                // lie ~1e8 box widths out, where e = r^beta overflows to inf and 0 * inf would give NaN.
                 const float r2 = hu * hu + hv * hv, r2c = fmaxf(r2, 1e-12f), lr = logf(r2c);
                 const float e = expf(0.5f * P.beta * lr);
                 const float gr2 = r2 >= 1e-12f ? -4.5f * g * gg * 0.5f * P.beta * e / r2c : 0.f;
                 ghu = 2.f * hu * gr2; ghv = 2.f * hv * gr2;
                 sc[16] += -4.5f * g * gg * e * 0.5f * lr;
+            } else {
+                ghu = 0.f; ghv = 0.f;
             }
 #pragma unroll
             for (int j = 0; j < HD; ++j) {
