@@ -65,7 +65,10 @@ def optical_depth_torch(prim, x, dt, mu, R, s, rho, w1, b1, w2, b2, kg, prior, c
         return tau
     dc = torch.bmm(h, cw[prim])                                                  # (P,S,3)
     den = sigma.sum(-1, keepdim=True)
-    cbar = (sigma[..., None] * dc).sum(1) / torch.where(den > 0, den, torch.ones_like(den))
+    # den below 1e-20 counts as 0 (2026-12-07): the segment's opacity is then ~1e-20 and its colour irrelevant,
+    # while autograd's -num / den^2 would underflow to num / 0 = NaN in float32
+    ok = den > 1e-20
+    cbar = torch.where(ok, (sigma[..., None] * dc).sum(1), 0.0) / torch.where(ok, den, torch.ones_like(den))
     return tau, cbar
 
 
