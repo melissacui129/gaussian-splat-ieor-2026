@@ -26,3 +26,8 @@ on most of the 12 pairs. Details and discussion: `docs/worklog/2026-12-05_Shuoru
 Train times vary by about ±30% with the laptop's thermal throttling. Two runs have unusable train times
 because they shared the GPU with another job (reloc chair 1K: 564 min; reloc ficus 1K: 75 min, likely the same overlap); their quality
 metrics are unaffected.
+
+`figures/` (built from the saved renders by `figures/make_figures.py`, no GPU needed): (1) combo_profile at
+1K–8K on one test view per scene; (2) the Dec 5 baseline vs combo_profile at 1K–4K, zoomed; (3) the Dec 4
+full 7K runs, ours 8K (colour head) vs 3DGS capped at 8K and uncapped, on Lego and Chair (combo_profile has
+not been run at 7K yet; no local 3DGS renders of Ficus). Numbers under the images are that view's PSNR.
