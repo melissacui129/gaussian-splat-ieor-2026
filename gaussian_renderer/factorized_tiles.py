@@ -55,15 +55,16 @@ def prepare(model, cam):
     dirs = model.p["xyz"] - cam.center
     dirs = dirs / dirs.norm(dim=-1, keepdim=True)
     color = (eval_sh(model.active_sh_degree, feats, dirs) + 0.5).clamp_min(0)          # (N,3)
-    kg = model.k_grid()                                                                  # (N,K,D)
+    nt = model.nets()            # per-primitive network weights (stored, or decoded from codes)
+    kg = model.k_grid(nt)                                                                # (N,K,D)
     prim = dict(mu=model.p["xyz"], R=model.rotmats().reshape(-1, 9), s=model.scales(), rho=rho,
-                w1=model.p["qw1"], b1=model.p["qb1"], w2=model.p["qw2"], b2=model.p["qb2"],
+                w1=nt["qw1"], b1=nt["qb1"], w2=nt["qw2"], b2=nt["qb2"],
                 kg=kg, color=color)
     # Triton kernels: q-network output layer folded into the k-grid (see the comment above the kernels)
-    prim["A"] = torch.bmm(model.p["qw2"], kg.transpose(1, 2)).contiguous()                # (N,H,K)
-    prim["c"] = (torch.bmm(model.p["qb2"][:, None, :], kg.transpose(1, 2)).squeeze(1) + _prior(prim)).contiguous()
+    prim["A"] = torch.bmm(nt["qw2"], kg.transpose(1, 2)).contiguous()                    # (N,H,K)
+    prim["c"] = (torch.bmm(nt["qb2"][:, None, :], kg.transpose(1, 2)).squeeze(1) + _prior(prim)).contiguous()
     if getattr(model, "color_uv", False):
-        prim["cw"] = model.p["cw"]                       # (N,H,3) colour head on the q-network's hidden layer
+        prim["cw"] = nt["cw"]                            # (N,H,3) colour head on the q-network's hidden layer
     if getattr(model, "profile", False):
         prim["beta"] = model.betas()                     # (N,) learnable 2D-profile exponents
     with torch.no_grad():

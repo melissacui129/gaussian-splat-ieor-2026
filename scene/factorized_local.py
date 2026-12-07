@@ -33,6 +33,16 @@ support box edge) and a per-primitive shape exponent beta_i = 1 + 7 sigmoid(prof
 2 at initialisation (the Gaussian). beta > 2 flattens the top and sharpens the edge (towards a disc),
 beta < 2 makes it peakier. The value on the support edge, exp(-4.5), is the same for every beta, so
 culling and the support box are unchanged. Only the CUDA tile renderer (and the PyTorch reference) support it.
+
+Optional shared decoder (code_dim=C > 0, 2026-12-07, to shrink the primitive): instead of storing its own
+network weights (q, k and colour head: 184 + 24 numbers at H = 8, D = 8, K = 16), each primitive stores a
+code c_i of C numbers, and one linear decoder shared by the whole scene produces the weights:
+    theta_i = b + c_i @ W          (b: T, W: C x T, T = all network weights of one primitive)
+i.e. the N x T matrix of per-primitive weights is constrained to rank C (plus a shared mean). At the start,
+codes are N(0, 1) and each block of W has std sigma_block / sqrt(C), so every primitive's weights have the
+same distribution as with private weights (sigma: qw1 1, qw2 0.01, kw1 2, kb1 0.5, kw2 1/sqrt(H), rest 0).
+The renderers receive the decoded weights, so the kernels are unchanged; gradients reach c_i, W and b
+through PyTorch. Densification copies codes as it copied networks.
 """
 import math
 import torch
@@ -41,6 +51,7 @@ from utils.sh_utils import RGB2SH
 
 PER_PRIM = ["xyz", "rotation", "scaling", "opacity", "f_dc", "f_rest",
             "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]      # + "cw" when color_uv, "profile"
+NETS = ["qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2", "cw"]    # per-primitive network weights
 BETA_MIN, BETA_MAX = 1.0, 8.0
 
 
@@ -55,7 +66,10 @@ def profile_2d(hu, hv, beta=None):
     r2 = hu * hu + hv * hv
     if beta is None:
         return torch.exp(-4.5 * r2)
-    return torch.exp(-4.5 * r2.clamp_min(1e-12) ** (0.5 * beta))
+    # r2 capped at 100 (10 box widths out, where p2D = exp(-4.5 * 10^beta) = 0 and the sample is outside the
+    # box anyway): far out, r2^(beta/2) overflows to inf and its gradient would be 0 * inf = NaN (2026-12-07,
+    # the same guard as in the CUDA kernel, worklog 2026-12-06 section 3)
+    return torch.exp(-4.5 * r2.clamp(1e-12, 100.0) ** (0.5 * beta))
 
 
 def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
@@ -71,10 +85,13 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
-                 attention="exact", num_features=32, device="cuda", color_uv=False, profile=False):
+                 attention="exact", num_features=32, device="cuda", color_uv=False, profile=False,
+                 code_dim=0):
         super().__init__()
         self.color_uv = color_uv
         self.profile = profile
+        self.code_dim = code_dim          # > 0: network weights decoded from per-primitive codes (see top)
+        self.shared = {}                  # name -> nn.Parameter not indexed by primitive (the decoder)
         assert attention in ("exact", "performer")
         self.max_sh_degree = sh_degree
         self.active_sh_degree = 0
@@ -142,8 +159,39 @@ class LocalFactorizedModel(nn.Module):
             init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
         if self.profile:
             init["profile"] = torch.zeros(N, 1, device=dev)  # beta = 2: starts as the Gaussian
+        if self.code_dim:                                    # shared decoder instead of private weights
+            C = self.code_dim
+            sigma = {"qw1": 1.0, "qw2": 0.01, "kw1": 2.0, "kb1": 0.5, "kw2": 1 / math.sqrt(H)}
+            cols = [torch.full((math.prod(self._net_shapes()[n]),), sigma.get(n, 0.0), device=dev)
+                    for n in self._net_names()]
+            std = torch.cat(cols) / math.sqrt(C)
+            for n in self._net_names():
+                del init[n]
+            init["code"] = torch.randn(N, C, device=dev)
+            self.shared = {"dec_w": nn.Parameter(torch.randn(C, std.numel(), device=dev) * std),
+                           "dec_b": nn.Parameter(torch.zeros(std.numel(), device=dev))}
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
         self._reset_stats(N)
+
+    def _net_names(self):
+        return [n for n in NETS if n != "cw" or self.color_uv]
+
+    def _net_shapes(self):
+        H, D = self.hidden, self.d_qk
+        return {"qw1": (2, H), "qb1": (H,), "qw2": (H, D), "qb2": (D,), "kw1": (1, H), "kb1": (H,),
+                "kw2": (H, D), "kb2": (D,), "cw": (H, 3)}
+
+    def nets(self):
+        """Per-primitive network weights {name: (N, ...)}: the stored ones, or decoded from the codes."""
+        if not self.code_dim:
+            return {n: self.p[n] for n in self._net_names()}
+        flat = torch.addmm(self.shared["dec_b"], self.p["code"], self.shared["dec_w"])      # (N, T)
+        out, i, shapes = {}, 0, self._net_shapes()
+        for n in self._net_names():
+            k = math.prod(shapes[n])
+            out[n] = flat[:, i:i + k].reshape((-1,) + shapes[n]).contiguous()
+            i += k
+        return out
 
     # ------------------------------------------------------------ properties
     def scales(self):
@@ -161,22 +209,25 @@ class LocalFactorizedModel(nn.Module):
         return quat_to_rotmat(self.p["rotation"])
 
     def num_params(self):
-        return sum(v.numel() for v in self.p.values())
+        """All trainable numbers: per-primitive ones and the shared decoder (if any)."""
+        return sum(v.numel() for v in self.p.values()) + sum(v.numel() for v in self.shared.values())
 
     def oneup_sh(self):
         self.active_sh_degree = min(self.active_sh_degree + 1, self.max_sh_degree)
 
     # ------------------------------------------------------------ attention
-    def k_grid(self):
+    def k_grid(self, nets=None):
         """k_i evaluated on the K-point depth grid for every primitive: (N, K, D)."""
+        nt = self.nets() if nets is None else nets
         w = self.w_grid.view(1, self.K, 1)                                   # (1,K,1)
-        h = torch.tanh(w * self.p["kw1"] + self.p["kb1"][:, None, :])        # (N,K,H)
-        return torch.bmm(h, self.p["kw2"]) + self.p["kb2"][:, None, :]      # (N,K,D)
+        h = torch.tanh(w * nt["kw1"] + nt["kb1"][:, None, :])                # (N,K,H)
+        return torch.bmm(h, nt["kw2"]) + nt["kb2"][:, None, :]              # (N,K,D)
 
     def _q(self, idx, uv_hat):
         """uv_hat (P,S,2) local normalised coords for pairs whose primitive is idx (P,)."""
-        h = torch.tanh(torch.bmm(uv_hat, self.p["qw1"][idx]) + self.p["qb1"][idx][:, None, :])
-        return torch.bmm(h, self.p["qw2"][idx]) + self.p["qb2"][idx][:, None, :]   # (P,S,D)
+        nt = self.nets()
+        h = torch.tanh(torch.bmm(uv_hat, nt["qw1"][idx]) + nt["qb1"][idx][:, None, :])
+        return torch.bmm(h, nt["qw2"][idx]) + nt["qb2"][idx][:, None, :]   # (P,S,D)
 
     def _interp(self, w_hat):
         """Linear-interpolation indices/weights of w_hat (P,S) on the depth grid."""
@@ -223,9 +274,10 @@ class LocalFactorizedModel(nn.Module):
         if self.backend == "triton" and self.attention == "exact":
             from gaussian_renderer.factorized_kernels import optical_depth_triton
             rho = -torch.log1p(-self.opacities().clamp(max=0.999)).squeeze(-1)
+            nt = self.nets()
             return optical_depth_triton(prim, x, dt, self.p["xyz"], self.rotmats(), self.scales(), rho,
-                                        self.p["qw1"], self.p["qb1"], self.p["qw2"], self.p["qb2"],
-                                        self.k_grid(), self.prior, precision=self.kernel_precision)
+                                        nt["qw1"], nt["qb1"], nt["qw2"], nt["qb2"],
+                                        self.k_grid(nt), self.prior, precision=self.kernel_precision)
         return self.density(prim, x, self.k_grid()).sum(-1) * dt
 
     def density(self, idx, x_world, kg, R=None, s=None):
@@ -281,11 +333,14 @@ class LocalFactorizedModel(nn.Module):
     # ----------------------------------------------------------- optimizer
     def setup_optimizer(self, lrs: dict):
         groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in self.p]
+        groups += [{"params": [v], "lr": lrs[n], "name": n, "shared": True} for n, v in self.shared.items()]
         self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
 
     def _replace_params(self, new: dict, keep_mask=None):
         """Swap per-primitive tensors, carrying Adam moments over (zeros for new rows)."""
         for group in self.optimizer.param_groups:
+            if group.get("shared"):
+                continue                  # the decoder is not indexed by primitive
             name = group["name"]
             old = group["params"][0]
             state = self.optimizer.state.pop(old, None)
@@ -402,13 +457,15 @@ class LocalFactorizedModel(nn.Module):
                 "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
                                num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv,
-                               profile=self.profile),
+                               profile=self.profile, code_dim=self.code_dim),
+                "shared": {k: v.detach().cpu() for k, v in self.shared.items()},
                 "omega": getattr(self, "omega", None)}
 
     @classmethod
     def from_state(cls, st, device="cuda"):
         m = cls(device=device, **st["config"])
         m.p = {k: nn.Parameter(v.to(device)) for k, v in st["p"].items()}
+        m.shared = {k: nn.Parameter(v.to(device)) for k, v in st.get("shared", {}).items()}
         m.active_sh_degree = st["active_sh_degree"]
         m.min_scale = st.get("min_scale", 0.0)
         if st.get("omega") is not None:

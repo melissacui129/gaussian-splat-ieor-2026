@@ -36,9 +36,13 @@ def random_scene(N=300, seed=0, color_uv=False, **size):
         m.p["opacity"].copy_(torch.randn(N, 1, generator=g) + 1.0)
         m.p["f_rest"].copy_(torch.randn(*m.p["f_rest"].shape, generator=g) * 0.1)
         for n in ("qw2", "kw2"):
-            m.p[n].copy_(torch.randn(*m.p[n].shape, generator=g) * 0.5)
-        if color_uv:                 # a colour head that actually varies across each primitive
+            if n in m.p:
+                m.p[n].copy_(torch.randn(*m.p[n].shape, generator=g) * 0.5)
+        if color_uv and "cw" in m.p:  # a colour head that actually varies across each primitive
             m.p["cw"].copy_(torch.randn(*m.p["cw"].shape, generator=g) * 0.3)
+        if size.get("code_dim"):     # shared decoder: make the decoded q / k / colour weights vary a lot
+            m.shared["dec_w"].add_(torch.randn(*m.shared["dec_w"].shape, generator=g).cuda() * 0.2)
+            m.shared["dec_b"].add_(torch.randn(*m.shared["dec_b"].shape, generator=g).cuda() * 0.2)
         if size.get("profile"):      # 2D-profile exponents spread over (1, 8)
             m.p["profile"].copy_(torch.randn(*m.p["profile"].shape, generator=g) * 1.5)
     m.active_sh_degree = 3
@@ -83,10 +87,11 @@ def trained_scene(path):
 
 
 def grads_of(m, img, upstream):
-    for v in m.p.values():
+    params = {**m.p, **m.shared}     # per-primitive tensors and the shared decoder (--code_dim)
+    for v in params.values():
         v.grad = None
     (img * upstream).sum().backward()
-    return {k: v.grad.detach().clone() for k, v in m.p.items() if v.grad is not None}
+    return {k: v.grad.detach().clone() for k, v in params.items() if v.grad is not None}
 
 
 def compare(m, cam, label, jitter=0.0, rules=True):
@@ -95,7 +100,7 @@ def compare(m, cam, label, jitter=0.0, rules=True):
     alpha lies within ~1e-6 of 1/255 can be skipped by one implementation and kept by the other (both
     are right up to rounding); such a flip changes a pixel by less than 1/255 and is allowed in few pixels."""
     ft.ALPHA_MIN, ft.T_MIN = (1.0 / 255.0, 1e-4) if rules else (0.0, 1e-30)
-    for v in m.p.values():
+    for v in list(m.p.values()) + list(m.shared.values()):
         v.requires_grad_(True)
     bg = torch.ones(3, device="cuda")
     torch.manual_seed(1)
@@ -105,7 +110,7 @@ def compare(m, cam, label, jitter=0.0, rules=True):
     g_r = grads_of(m, img_r, upstream)
     scale = max(g.norm().item() for g in g_r.values())
     for name, fn in BACKENDS.items():
-        if name == "triton" and (getattr(m, "profile", False) or (m.hidden, m.K) != (16, 32)):
+        if name == "triton" and (getattr(m, "profile", False) or (m.hidden, m.K) != (16, 32) or m.code_dim):
             continue                 # Triton (reference only): default network size, Gaussian profile
         prep = prepare(m, cam)
         img_t = fn(*prep, cam, bg, 8, jitter, precision="ieee")
@@ -150,6 +155,10 @@ if __name__ == "__main__":
         m, cam = random_scene(seed=seed, color_uv=True, profile=True)
         compare(m, cam, f"random scene {seed}, colour head, learnable profile, strict", rules=False)
         compare(m, cam, f"random scene {seed}, colour head, learnable profile, 3DGS rules")
+    for seed in (0, 2):              # shared decoder: weights decoded from 8-number codes (gradients to codes, W, b)
+        m, cam = random_scene(seed=seed, color_uv=True, profile=True, hidden=8, d_qk=8, num_z_bins=16, code_dim=8)
+        compare(m, cam, f"random scene {seed}, code_dim 8, H=8, K=16, profile, strict", rules=False)
+        compare(m, cam, f"random scene {seed}, code_dim 8, H=8, K=16, profile, 3DGS rules")
     m, cam = parallel_axis_scene()   # regression: padding rows with an axis-parallel miss ray (NaN before 2026-12-06)
     compare(m, cam, "learnable profile, axis perpendicular to the pixel (0, 0) ray, strict", rules=False)
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):

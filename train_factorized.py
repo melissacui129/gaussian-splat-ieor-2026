@@ -229,6 +229,14 @@ def main():
     ap.add_argument("--init", choices=["random", "carve"], default="random",
                     help="Blender scenes: random points in [-1.3, 1.3]^3 as 3DGS, or space carving")
     ap.add_argument("--opacity_lr", type=float, default=0.05)
+    ap.add_argument("--xyz_lr_scale", type=float, default=1.0,
+                    help="multiplies the 3DGS position learning rate (1.6e-4 -> 1.6e-6 x extent); 2026-12-07")
+    ap.add_argument("--xyz_lr_max_steps", type=int, default=0,
+                    help="iterations over which the position learning rate decays from its initial to its final "
+                         "value (0 = the run length, --iterations). 3DGS uses 30000 whatever the run length, so "
+                         "a 7K 3DGS run ends at 34%% of the initial rate; 30000 reproduces that (scaled by "
+                         "--schedule_scale). 2026-12-07")
+    ap.add_argument("--scaling_lr", type=float, default=5e-3, help="log-scale learning rate (3DGS: 5e-3)")
     ap.add_argument("--min_scale_rel", type=float, default=2e-4,
                     help="floor on primitive scales, as a fraction of the scene extent (numerical stability "
                          "of very thin primitives; see LocalFactorizedModel.min_scale). 0 disables")
@@ -242,6 +250,10 @@ def main():
                          "starting at the Gaussian (beta = 2); extension beyond the proposal's Gaussian p2D. "
                          "CUDA tiles backend only")
     ap.add_argument("--profile_lr", type=float, default=0.01, help="raw profile parameter (beta = 2 at 0)")
+    ap.add_argument("--code_dim", type=int, default=0,
+                    help="> 0: each primitive stores a code of this size and one shared linear decoder makes "
+                         "its network weights (scene/factorized_local.py); 0: private weights")
+    ap.add_argument("--code_lr", type=float, default=5e-3, help="per-primitive codes (--code_dim)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--schedule_scale", type=float, default=1.0,
@@ -260,6 +272,7 @@ def main():
         if args.opacity_reset_interval:
             args.opacity_reset_interval = max(1, round(args.opacity_reset_interval * args.schedule_scale))
         args.relocate_gap = round(args.relocate_gap * args.schedule_scale)
+        args.xyz_lr_max_steps = round(args.xyz_lr_max_steps * args.schedule_scale)
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
@@ -291,7 +304,7 @@ def main():
         raise SystemExit("--profile needs --renderer tiles, --backend cuda (or torch) and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev, color_uv=args.color_uv,
-                                 profile=args.profile)
+                                 profile=args.profile, code_dim=args.code_dim)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -310,12 +323,14 @@ def main():
         log(f"init: {xyz.shape[0]} SfM points")
     model.init_from_points(xyz, rgb)
 
-    xyz_lr = get_expon_lr_func(1.6e-4 * extent, 1.6e-6 * extent, max_steps=args.iterations)
-    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
+    xyz_lr = get_expon_lr_func(1.6e-4 * extent * args.xyz_lr_scale, 1.6e-6 * extent * args.xyz_lr_scale,
+                               max_steps=args.xyz_lr_max_steps or args.iterations)
+    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": args.scaling_lr, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
     lrs["cw"] = args.color_lr
     lrs["profile"] = args.profile_lr
+    lrs.update(code=args.code_lr, dec_w=args.attn_lr, dec_b=args.attn_lr)   # --code_dim only
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -454,7 +469,8 @@ def main():
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
                width=test[0]["cam"].W, height=test[0]["cam"].H, culling_check_max_abs_diff=diff,
                gpu=torch.cuda.get_device_name(), hidden=args.hidden, d_qk=args.d_qk, z_bins=args.z_bins,
-               samples=args.samples)
+               samples=args.samples, code_dim=args.code_dim,
+               shared_parameters=sum(v.numel() for v in model.shared.values()))
     if model.profile:                 # distribution of the learned 2D-profile exponents
         b = model.betas().detach()
         res.update(profile=True, beta_quantiles={f"q{int(100 * q)}": round(torch.quantile(b, q).item(), 3)
