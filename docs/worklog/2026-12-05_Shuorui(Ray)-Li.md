@@ -3,7 +3,6 @@
 Decisions from the discussion today:
 - All our runs use the hand-written CUDA backend (`--backend cuda`); Triton stays as a reference only.
 - Every comparison runs all methods on the same machine (here: the RTX 4070 Laptop GPU).
-- Insomnia is on hold.
 - Before going back to full 7K runs and the 3DGS paper comparison, model changes are screened with a
   faster protocol (section 1).
 
@@ -129,8 +128,8 @@ hurt most (lego 1K: the loss rises after the reset at 2572, while the baseline's
 
 ### Status at the pause (Dec 5, 18:40)
 
-The laptop was needed for other work, so the queue was stopped (the user chose to resume on the laptop
-rather than move to Insomnia, which would need a baseline re-run there to keep timings same-hardware).
+The laptop was needed for other work, so the queue was stopped and later resumed on the same laptop, so
+that all runs (and their timings) stay on the same hardware.
 Done: baseline, h8_k16, profile, reloc (12/12 each), s4 11/12. Left: s4 ficus 8K, grow (12), the NaN
 diagnostic for --profile, reloc_gap (12), about 3.5 h. Two runs (s4 ficus 8K, grow lego 1K) had failed
 just before the pause because Windows' `vswhere.exe` crashed at start-up (0xC0000142, a transient system
