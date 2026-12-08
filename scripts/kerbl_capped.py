@@ -13,6 +13,8 @@ Two changes, both applied in memory (monkeypatching the GaussianModel class):
      (LocalFactorizedModel.densify_and_prune). Pruning is unchanged.
   2. Initialisation. The 100K random Blender points are subsampled to KERBL_INIT_POINTS
      (default: the budget), so the budget also holds at the start, as in our runs.
+  3. Seed (optional). 3DGS always seeds Python/NumPy/PyTorch with 0 (utils.general_utils.safe_state);
+     KERBL_SEED=<n> reseeds them with n right after, so repeated runs are independent seeds, as ours.
 Everything else (losses, learning rates, schedule, opacity reset, rasterizer) is the unmodified 3DGS code.
 """
 import os
@@ -53,9 +55,23 @@ def create_from_pcd_subsampled(self, pcd, spatial_lr_scale):
     return _orig_create_from_pcd(self, pcd, spatial_lr_scale)
 
 
+import utils.general_utils as _gu                   # noqa: E402
+SEED = os.environ.get("KERBL_SEED")
+if SEED is not None:
+    _orig_safe_state = _gu.safe_state
+
+    def safe_state_seeded(silent):
+        _orig_safe_state(silent)
+        import random
+        random.seed(int(SEED))
+        np.random.seed(int(SEED))
+        torch.manual_seed(int(SEED))
+
+    _gu.safe_state = safe_state_seeded              # train.py imports it by name when run below
+
 GaussianModel.densify_and_prune = densify_and_prune_capped
 GaussianModel.create_from_pcd = create_from_pcd_subsampled
-print(f"[kerbl_capped] primitive budget {CAP}, init points {INIT}")
+print(f"[kerbl_capped] primitive budget {CAP}, init points {INIT}, seed {SEED if SEED is not None else 0}")
 
 sys.argv = ["train.py"] + sys.argv[1:]
 runpy.run_path("train.py", run_name="__main__")

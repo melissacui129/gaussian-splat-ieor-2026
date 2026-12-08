@@ -26,6 +26,13 @@ direction, exactly as in 3DGS. Optional (color_uv=True, 2026-12-04): a colour th
 the primitive's footprint, c_i(u, v) = SH_i(view) + h_i(u, v) @ Wc_i, where h_i is the hidden layer the
 q-network already computes and Wc_i ("cw", H x 3) starts at zero. A ray's colour inside a primitive is
 the density-weighted mean along its segment. Only the stage-2 tile renderer supports it.
+
+Optional learnable 2D profile (profile=True, 2026-12-05, an extension beyond the proposal, whose p2D is a
+regular 2D Gaussian): p2D_i = exp(-4.5 * r^beta_i) with r^2 = (u / 3su)^2 + (v / 3sv)^2 (r = 1 on the
+support box edge) and a per-primitive shape exponent beta_i = 1 + 7 sigmoid(profile_i - log 6) in (1, 8),
+2 at initialisation (the Gaussian). beta > 2 flattens the top and sharpens the edge (towards a disc),
+beta < 2 makes it peakier. The value on the support edge, exp(-4.5), is the same for every beta, so
+culling and the support box are unchanged. Only the CUDA tile renderer (and the PyTorch reference) support it.
 """
 import math
 import torch
@@ -33,7 +40,22 @@ import torch.nn as nn
 from utils.sh_utils import RGB2SH
 
 PER_PRIM = ["xyz", "rotation", "scaling", "opacity", "f_dc", "f_rest",
-            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]      # + "cw" when color_uv
+            "qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2"]      # + "cw" when color_uv, "profile"
+BETA_MIN, BETA_MAX = 1.0, 8.0
+
+
+def profile_beta(raw):
+    """Shape exponent beta in (BETA_MIN, BETA_MAX) from the raw parameter; raw = 0 gives beta = 2."""
+    return BETA_MIN + (BETA_MAX - BETA_MIN) * torch.sigmoid(raw - math.log((BETA_MAX - 2) / (2 - BETA_MIN)))
+
+
+def profile_2d(hu, hv, beta=None):
+    """p2D at normalised local coordinates (hu, hv) = (u / 3su, v / 3sv). beta None: the Gaussian
+    exp(-4.5 r^2); else exp(-4.5 r^beta), beta broadcastable to hu."""
+    r2 = hu * hu + hv * hv
+    if beta is None:
+        return torch.exp(-4.5 * r2)
+    return torch.exp(-4.5 * r2.clamp_min(1e-12) ** (0.5 * beta))
 
 
 def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
@@ -49,9 +71,10 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
-                 attention="exact", num_features=32, device="cuda", color_uv=False):
+                 attention="exact", num_features=32, device="cuda", color_uv=False, profile=False):
         super().__init__()
         self.color_uv = color_uv
+        self.profile = profile
         assert attention in ("exact", "performer")
         self.max_sh_degree = sh_degree
         self.active_sh_degree = 0
@@ -117,6 +140,8 @@ class LocalFactorizedModel(nn.Module):
         }
         if self.color_uv:
             init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
+        if self.profile:
+            init["profile"] = torch.zeros(N, 1, device=dev)  # beta = 2: starts as the Gaussian
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
         self._reset_stats(N)
 
@@ -127,6 +152,10 @@ class LocalFactorizedModel(nn.Module):
 
     def opacities(self):
         return torch.sigmoid(self.p["opacity"])
+
+    def betas(self):
+        """(N,) 2D-profile exponents, or None for the Gaussian profile."""
+        return profile_beta(self.p["profile"]).squeeze(-1) if self.profile else None
 
     def rotmats(self):
         return quat_to_rotmat(self.p["rotation"])
@@ -205,7 +234,8 @@ class LocalFactorizedModel(nn.Module):
         s = self.scales()[idx] if s is None else s[idx]                      # (P,3)
         local = torch.bmm(x_world - self.p["xyz"][idx][:, None, :], R)       # (P,S,3) = R^T(x-mu)
         hat = local / (3.0 * s[:, None, :])                                  # in [-1,1]^3 inside box
-        p2d = torch.exp(-4.5 * (hat[..., 0] ** 2 + hat[..., 1] ** 2))
+        beta = self.betas()
+        p2d = profile_2d(hat[..., 0], hat[..., 1], None if beta is None else beta[idx][:, None])
         pmf = self.depth_pmf(idx, hat[..., :2], hat[..., 2], kg)
         cell = (2.0 / (self.K - 1)) * 3.0 * s[:, 2:3]                        # grid cell width in w
         rho = -torch.log1p(-self.opacities()[idx].clamp(max=0.999))          # (P,1)
@@ -276,7 +306,7 @@ class LocalFactorizedModel(nn.Module):
     @torch.no_grad()
     def densify_and_prune(self, frac, max_prims, scene_extent, percent_dense=0.01,
                           min_opacity=0.005, max_world_scale=None, grad_threshold=None,
-                          max_screen_size=None):
+                          max_screen_size=None, relocate_frac=0.0):
         """
         3DGS adaptive density control (GaussianModel.densify_and_prune in 3DGS), with a primitive budget:
         - candidates: average densification gradient >= grad_threshold (3DGS rule, used when
@@ -287,6 +317,9 @@ class LocalFactorizedModel(nn.Module):
           gradient are taken (the budget is the project's experimental variable, not part of 3DGS)
         - prune: opacity < min_opacity; and, when given, world size > max_world_scale or screen
           half-size > max_screen_size pixels (3DGS: 0.1 * extent and 20 px, after the first reset)
+        - relocate_frac > 0 (2026-12-05, not in 3DGS): when the budget leaves no room for all candidates,
+          remove up to relocate_frac * N of the lowest-opacity non-candidates to make room, so a full budget
+          keeps moving primitives from where they contribute least to where the gradient is largest
         """
         avg = self.grad_accum / self.hit_count.clamp_min(1)
         avg[self.hit_count == 0] = 0
@@ -295,6 +328,14 @@ class LocalFactorizedModel(nn.Module):
             n_cand = int((avg >= grad_threshold).sum())
         else:
             n_cand = int(frac * self.N)
+        drop = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        if relocate_frac > 0 and n_cand > max(room, 0) and (avg > 0).any():
+            n_drop = min(n_cand - max(room, 0), int(relocate_frac * self.N))
+            if n_drop > 0:
+                score = self.opacities().squeeze(-1).clone()
+                score[avg.topk(min(n_cand, self.N)).indices] = float("inf")     # never drop a candidate
+                drop[score.topk(n_drop, largest=False).indices] = True
+                room = max(room, 0) + n_drop
         if n_cand > 0 and room > 0 and (avg > 0).any():
             n_cand = min(n_cand, room)
             cand = torch.zeros(self.N, dtype=torch.bool, device=self.device)
@@ -322,7 +363,7 @@ class LocalFactorizedModel(nn.Module):
                         new[n].append(v)
             cat = {n: torch.cat(v, 0) for n, v in new.items()}
             n_before = self.N
-            keep = torch.cat([~split, torch.ones(cat["xyz"].shape[0] - n_before, dtype=torch.bool,
+            keep = torch.cat([~split & ~drop, torch.ones(cat["xyz"].shape[0] - n_before, dtype=torch.bool,
                                                  device=self.device)])
             self._replace_params(cat)
             self._prune(keep)
@@ -360,7 +401,8 @@ class LocalFactorizedModel(nn.Module):
                 "active_sh_degree": self.active_sh_degree,
                 "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
-                               num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv),
+                               num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv,
+                               profile=self.profile),
                 "omega": getattr(self, "omega", None)}
 
     @classmethod

@@ -25,10 +25,10 @@ BACKENDS = {"triton": render_tiles_triton, "cuda": render_tiles_cuda}
 from scene.factorized_local import LocalFactorizedModel  # noqa: E402
 
 
-def random_scene(N=300, seed=0, color_uv=False):
+def random_scene(N=300, seed=0, color_uv=False, **size):
     torch.manual_seed(seed)          # the attention networks are initialised from the global RNG
     g = torch.Generator().manual_seed(seed)
-    m = LocalFactorizedModel(device="cuda", color_uv=color_uv)
+    m = LocalFactorizedModel(device="cuda", color_uv=color_uv, **size)
     m.init_from_points(torch.rand(N, 3, generator=g) * 1.6 - 0.8, torch.rand(N, 3, generator=g))
     with torch.no_grad():
         m.p["rotation"].copy_(torch.randn(N, 4, generator=g))
@@ -39,6 +39,8 @@ def random_scene(N=300, seed=0, color_uv=False):
             m.p[n].copy_(torch.randn(*m.p[n].shape, generator=g) * 0.5)
         if color_uv:                 # a colour head that actually varies across each primitive
             m.p["cw"].copy_(torch.randn(*m.p["cw"].shape, generator=g) * 0.3)
+        if size.get("profile"):      # 2D-profile exponents spread over (1, 8)
+            m.p["profile"].copy_(torch.randn(*m.p["profile"].shape, generator=g) * 1.5)
     m.active_sh_degree = 3
     # camera at distance 4 looking at the origin (Blender-like), COLMAP convention
     import numpy as np
@@ -46,6 +48,29 @@ def random_scene(N=300, seed=0, color_uv=False):
     right = np.cross(fwd, [0, 0, 1.0]); right /= np.linalg.norm(right); down = np.cross(fwd, right)
     Rc2w = np.stack([right, down, fwd], 1)
     cam = Cam(Rc2w, -Rc2w.T @ eye, 0.69, 0.69, 72, 56)
+    return m, cam
+
+
+def parallel_axis_scene(seed=0):
+    """Regression scene for the --profile NaN (worklog 2026-12-06): primitive 0 sits at the image centre
+    with its local u axis perpendicular to the ray of pixel (0, 0) and beta near 8. The padding rows of
+    pgrad_kernel use that ray, which misses the box: the slab test puts the sample ~1e9 box widths out,
+    where r^beta overflows to inf. The kernel must give finite gradients (it used to give 0 * inf = NaN)."""
+    m, cam = random_scene(seed=seed, color_uv=True, profile=True)
+    R = cam.R.double().cpu()
+    d = R @ torch.tensor([(0.5 - cam.W / 2) / cam.fx, (0.5 - cam.H / 2) / cam.fy, 1.0], dtype=torch.float64)
+    d = d / d.norm()
+    a0 = torch.linalg.cross(d, torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)); a0 = a0 / a0.norm()
+    a1 = d - (d @ a0) * a0; a1 = a1 / a1.norm()
+    M = torch.stack([a0, a1, torch.linalg.cross(a0, a1)], 1)        # columns: local axes in world space
+    w = 0.5 * math.sqrt(max(1.0 + M.trace().item(), 1e-12))          # rotation matrix -> quaternion (w,x,y,z)
+    q = torch.tensor([w, (M[2, 1] - M[1, 2]) / (4 * w), (M[0, 2] - M[2, 0]) / (4 * w), (M[1, 0] - M[0, 1]) / (4 * w)])
+    with torch.no_grad():
+        m.p["xyz"][0] = 0.0
+        m.p["rotation"][0] = q.float()
+        m.p["scaling"][0] = math.log(0.1)
+        m.p["opacity"][0] = 3.0
+        m.p["profile"][0] = 8.0                                       # beta = 1 + 7 sigmoid(8 - log 6) ~ 7.97
     return m, cam
 
 
@@ -80,9 +105,13 @@ def compare(m, cam, label, jitter=0.0, rules=True):
     g_r = grads_of(m, img_r, upstream)
     scale = max(g.norm().item() for g in g_r.values())
     for name, fn in BACKENDS.items():
+        if name == "triton" and (getattr(m, "profile", False) or (m.hidden, m.K) != (16, 32)):
+            continue                 # Triton (reference only): default network size, Gaussian profile
         prep = prepare(m, cam)
         img_t = fn(*prep, cam, bg, 8, jitter, precision="ieee")
         g_t = grads_of(m, img_t, upstream)
+        bad = [k for k, g in g_t.items() if not torch.isfinite(g).all()]
+        assert not bad, (name, "non-finite gradients", bad)
         d = (img_t - img_r).abs().amax(0)
         pix = d.max().item()
         n_off = int((d > 1e-4).sum())
@@ -114,6 +143,15 @@ if __name__ == "__main__":
         m, cam = random_scene(seed=seed, color_uv=True)
         compare(m, cam, f"random scene {seed}, colour head, strict", rules=False)
         compare(m, cam, f"random scene {seed}, colour head, 3DGS rules")
+    for h, k in ((8, 16), (4, 8), (12, 20)):   # smaller networks (CUDA builds one extension per size)
+        m, cam = random_scene(seed=1, color_uv=True, hidden=h, d_qk=h, num_z_bins=k)
+        compare(m, cam, f"random scene 1, colour head, H={h}, K={k}, strict", rules=False)
+    for seed in (0, 5):              # learnable 2D profile (exponent beta per primitive)
+        m, cam = random_scene(seed=seed, color_uv=True, profile=True)
+        compare(m, cam, f"random scene {seed}, colour head, learnable profile, strict", rules=False)
+        compare(m, cam, f"random scene {seed}, colour head, learnable profile, 3DGS rules")
+    m, cam = parallel_axis_scene()   # regression: padding rows with an axis-parallel miss ray (NaN before 2026-12-06)
+    compare(m, cam, "learnable profile, axis perpendicular to the pixel (0, 0) ray, strict", rules=False)
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         m, cam = trained_scene(sys.argv[1])
         # Only with the 3DGS rules: without the early stop, transmittance through an opaque trained scene

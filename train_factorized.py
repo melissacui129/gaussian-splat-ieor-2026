@@ -214,6 +214,13 @@ def main():
     ap.add_argument("--densify_until", type=float, default=0.5,
                     help="fraction of iterations (3DGS: 15K of 30K)")
     ap.add_argument("--densify_interval", type=int, default=100)
+    ap.add_argument("--relocate_frac", type=float, default=0.0,
+                    help="at a full budget, remove up to this fraction of the lowest-opacity primitives at each "
+                         "densification step to make room for the highest-gradient candidates (not in 3DGS)")
+    ap.add_argument("--relocate_gap", type=int, default=0,
+                    help="no relocation for this many iterations after an opacity reset (scaled by "
+                         "--schedule_scale): right after a reset every opacity is ~0.01, so 'lowest opacity' "
+                         "would pick nearly arbitrary primitives. 0: relocate at every densification step")
     ap.add_argument("--opacity_reset_interval", type=int, default=3000, help="0 disables")
     ap.add_argument("--max_screen_size", type=float, default=0,
                     help="prune primitives larger than this many pixels (half-size) after the first "
@@ -230,14 +237,29 @@ def main():
                     help="colour head: colour also varies across each primitive, SH + h(u,v) @ Wc "
                          "(LocalFactorizedModel); tiles renderer only")
     ap.add_argument("--color_lr", type=float, default=2.5e-3, help="colour head Wc (3DGS f_dc rate)")
+    ap.add_argument("--profile", action="store_true",
+                    help="learnable 2D profile exp(-4.5 r^beta) with a per-primitive exponent beta in (1, 8), "
+                         "starting at the Gaussian (beta = 2); extension beyond the proposal's Gaussian p2D. "
+                         "CUDA tiles backend only")
+    ap.add_argument("--profile_lr", type=float, default=0.01, help="raw profile parameter (beta = 2 at 0)")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--schedule_scale", type=float, default=1.0,
+                    help="multiply the iteration-based schedule (densify_from, densify_interval, "
+                         "opacity_reset_interval, SH degree step of 1000) by this factor; fast test runs use "
+                         "--iterations 3000 --schedule_scale 0.4286 (= 3000/7000) to compress the 7K schedule")
     ap.add_argument("--checkpoint_every", type=int, default=500,
                     help="save <model_path>/checkpoint.pt every k iterations (0 = never); removed once the "
                          "run has finished and been evaluated")
     ap.add_argument("--resume", action="store_true",
                     help="continue from <model_path>/checkpoint.pt if it exists (same arguments expected)")
     args = ap.parse_args()
+    if args.schedule_scale != 1.0:   # compressed schedule for short runs (see --schedule_scale)
+        args.densify_from = max(1, round(args.densify_from * args.schedule_scale))
+        args.densify_interval = max(1, round(args.densify_interval * args.schedule_scale))
+        if args.opacity_reset_interval:
+            args.opacity_reset_interval = max(1, round(args.opacity_reset_interval * args.schedule_scale))
+        args.relocate_gap = round(args.relocate_gap * args.schedule_scale)
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
@@ -265,8 +287,11 @@ def main():
         raise SystemExit("--backend cuda needs --renderer tiles")
     if args.color_uv and (args.renderer != "tiles" or args.attention != "exact"):
         raise SystemExit("--color_uv needs --renderer tiles and exact attention")
+    if args.profile and (args.renderer != "tiles" or args.backend == "triton" or args.attention != "exact"):
+        raise SystemExit("--profile needs --renderer tiles, --backend cuda (or torch) and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
-                                 args.attention, args.rf_features, dev, color_uv=args.color_uv)
+                                 args.attention, args.rf_features, dev, color_uv=args.color_uv,
+                                 profile=args.profile)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -290,6 +315,7 @@ def main():
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
     lrs["cw"] = args.color_lr
+    lrs["profile"] = args.profile_lr
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -327,13 +353,26 @@ def main():
         os.replace(tmp, ckpt_path)
 
     densify_until = int(args.densify_until * args.iterations)
+
+    def relocate_allowed(it):
+        """False within --relocate_gap iterations after the last opacity reset before `it` (resets happen
+        after the densification step of their iteration, at densify_from with a white background and at
+        multiples of opacity_reset_interval)."""
+        if not args.relocate_gap or not args.opacity_reset_interval:
+            return True
+        resets = [(it - 1) // args.opacity_reset_interval * args.opacity_reset_interval]
+        if args.white_background and it > args.densify_from:
+            resets.append(args.densify_from)
+        last = max(r for r in resets)
+        return last <= 0 or it - last >= args.relocate_gap
+    sh_every = max(1, round(1000 * args.schedule_scale))      # 3DGS raises the SH degree every 1000 its
     torch.cuda.reset_peak_memory_stats()
     t_start = time.perf_counter() - prior_seconds      # train_minutes counts time before a resume too
     for it in range(start_it, args.iterations + 1):
         for g in model.optimizer.param_groups:
             if g["name"] == "xyz":
                 g["lr"] = xyz_lr(it)
-        if it % 1000 == 0:
+        if it % sh_every == 0:
             model.oneup_sh()
 
         v = random.choice(train)
@@ -378,7 +417,8 @@ def main():
                                     max_world_scale=0.1 * extent if late else None,
                                     grad_threshold=args.densify_grad_threshold
                                     if args.densify_rule == "threshold" else None,
-                                    max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None)
+                                    max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None,
+                                    relocate_frac=args.relocate_frac if relocate_allowed(it) else 0.0)
             if it % 500 == 0 or model.N != n_before:
                 log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
         if it < densify_until and args.opacity_reset_interval and (
@@ -413,7 +453,12 @@ def main():
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
                width=test[0]["cam"].W, height=test[0]["cam"].H, culling_check_max_abs_diff=diff,
-               gpu=torch.cuda.get_device_name())
+               gpu=torch.cuda.get_device_name(), hidden=args.hidden, d_qk=args.d_qk, z_bins=args.z_bins,
+               samples=args.samples)
+    if model.profile:                 # distribution of the learned 2D-profile exponents
+        b = model.betas().detach()
+        res.update(profile=True, beta_quantiles={f"q{int(100 * q)}": round(torch.quantile(b, q).item(), 3)
+                                                 for q in (0.1, 0.25, 0.5, 0.75, 0.9)})
     with open(os.path.join(args.model_path, "metrics.json"), "w") as f:
         json.dump(res, f, indent=2)
     log(json.dumps(res, indent=2))
