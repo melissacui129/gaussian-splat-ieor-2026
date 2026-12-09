@@ -115,8 +115,8 @@ class LocalFactorizedModel(nn.Module):
                 nn.SiLU(),
                 nn.Linear(64, total_out),
             ).to(device)
-            # Zero-init final layer so initial weights start at 0 (preserving the Gaussian prior)
-            nn.init.zeros_(self.decoder[-1].weight)
+            # Small random init so d(decoder)/dz != 0 from step 0
+            nn.init.normal_(self.decoder[-1].weight, std=0.01)
             nn.init.zeros_(self.decoder[-1].bias)
 
     # ------------------------------------------------------------------ setup
