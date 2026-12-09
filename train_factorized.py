@@ -5,10 +5,10 @@ Train + evaluate the v2 local-frame factorized model with the splat-style render
         --iterations 7000 --init_prims 2000 --max_prims 8000
 
 Protocol matches the team's Kerbl baseline notebook so numbers are comparable:
-  * Blender: train on all 100 train views, score all 200 held-out test views
+- Blender: train on all 100 train views, score all 200 held-out test views
     (COLMAP scenes: every 8th image held out, as in 3DGS)
-  * ground truth = RGBA composited on the background at full resolution, then resized
-  * renders are quantised to 8 bit before scoring; PSNR / SSIM / LPIPS(VGG) use the repo's
+- ground truth = RGBA composited on the background at full resolution, then resized
+- renders are quantised to 8 bit before scoring; PSNR / SSIM / LPIPS(VGG) use the repo's
     own functions (same as metrics.py)
 Outputs (in -m): metrics.json, per_view.csv, model.pt, renders/ (first test views), log.txt
 """
@@ -130,6 +130,7 @@ def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="p
     from lpipsPyTorch.modules.lpips import LPIPS
     lp = LPIPS("vgg", "0.1").to(bg.device).eval()
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
+    model.sync_decoded_weights()
     rows, times = [], []
     agg = {"candidates": 0, "hits": 0, "truncated": 0, "rays": 0}
     for i, v in enumerate(views):
@@ -242,6 +243,10 @@ def main():
                          "starting at the Gaussian (beta = 2); extension beyond the proposal's Gaussian p2D. "
                          "CUDA tiles backend only")
     ap.add_argument("--profile_lr", type=float, default=0.01, help="raw profile parameter (beta = 2 at 0)")
+    ap.add_argument("--shared_decoder", action="store_true",
+                    help="generate per-primitive attention/color weights from a shared scene MLP + latent code z")
+    ap.add_argument("--latent_dim", type=int, default=8)
+    ap.add_argument("--decoder_lr", type=float, default=1e-3)
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--schedule_scale", type=float, default=1.0,
@@ -291,7 +296,8 @@ def main():
         raise SystemExit("--profile needs --renderer tiles, --backend cuda (or torch) and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev, color_uv=args.color_uv,
-                                 profile=args.profile)
+                                 profile=args.profile, shared_decoder=args.shared_decoder,
+                                 latent_dim=args.latent_dim)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -316,6 +322,8 @@ def main():
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
     lrs["cw"] = args.color_lr
     lrs["profile"] = args.profile_lr
+    lrs["z"] = args.attn_lr
+    lrs["decoder"] = args.decoder_lr
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -326,6 +334,8 @@ def main():
         model.backend, model.kernel_precision = args.backend, args.kernel_precision
         model.setup_optimizer(lrs)
         for g in model.optimizer.param_groups:
+            if g["name"] == "decoder":
+                continue
             st = ckpt["adam"].get(g["name"])
             if st is not None:
                 model.optimizer.state[g["params"][0]] = {k: v.to(dev) if k != "step" else v for k, v in st.items()}
@@ -342,7 +352,7 @@ def main():
         """Everything needed to continue training after iteration `it` (written atomically)."""
         adam = {g["name"]: {k: (v.detach().cpu() if torch.is_tensor(v) else v)
                             for k, v in model.optimizer.state.get(g["params"][0], {}).items()}
-                for g in model.optimizer.param_groups}
+                for g in model.optimizer.param_groups if g["name"] != "decoder"}
         tmp = ckpt_path + ".tmp"
         torch.save({"iteration": it, "ema": ema, "train_seconds": time.perf_counter() - t_start,
                     "model": model.state(), "adam": adam,
@@ -380,6 +390,7 @@ def main():
         if args.renderer == "tiles":
             # full image, as 3DGS; a random global offset of the 8 sample positions per step plays the
             # role of the stratified jitter of the patch renderer
+            model.sync_decoded_weights()
             prep = prepare_tiles(model, c)
             out = tile_renderer(args.backend)(*prep, c, bg, args.samples, random.uniform(-0.5, 0.5),
                                               precision=args.kernel_precision)
@@ -447,7 +458,7 @@ def main():
     res = evaluate(model, test, bg, args.model_path, args.samples, args.max_hits,
                    renderer=args.renderer, precision=args.kernel_precision, backend=args.backend)
     n_params = model.num_params()
-    res.update(method=f"Factorized v2 ({args.attention}{', colour head' if args.color_uv else ''})",
+    res.update(method=f"Factorized v2 ({args.attention}{', colour head' if args.color_uv else ''}{', shared decoder' if args.shared_decoder else ''})",
                init=args.init, init_prims=args.init_prims, max_prims=args.max_prims, seed=args.seed, backend=args.backend, renderer=args.renderer, kernel_precision=args.kernel_precision, scene=os.path.basename(args.source.rstrip("/\\")),
                primitives=model.N, trainable_parameters=n_params,
                params_per_primitive=n_params / model.N, model_MiB=n_params * 4 / 2 ** 20,

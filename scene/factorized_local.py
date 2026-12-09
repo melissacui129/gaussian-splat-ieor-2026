@@ -71,10 +71,13 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
-                 attention="exact", num_features=32, device="cuda", color_uv=False, profile=False):
+                 attention="exact", num_features=32, device="cuda", color_uv=False, profile=False,
+                 shared_decoder=False, latent_dim=8):
         super().__init__()
         self.color_uv = color_uv
         self.profile = profile
+        self.shared_decoder = shared_decoder
+        self.latent_dim = latent_dim
         assert attention in ("exact", "performer")
         self.max_sh_degree = sh_degree
         self.active_sh_degree = 0
@@ -97,6 +100,24 @@ class LocalFactorizedModel(nn.Module):
         if attention == "performer":
             self.register_buffer("omega", self._orthogonal_features(num_features, d_qk).to(device))
         self._reset_stats(0)
+        if self.shared_decoder:
+            self._weight_specs = [
+                ("qw1", (2, hidden)), ("qb1", (hidden,)),
+                ("qw2", (hidden, d_qk)), ("qb2", (d_qk,)),
+                ("kw1", (1, hidden)), ("kb1", (hidden,)),
+                ("kw2", (hidden, d_qk)), ("kb2", (d_qk,)),
+            ]
+            if self.color_uv:
+                self._weight_specs.append(("cw", (hidden, 3)))
+            total_out = sum(math.prod(shape) for _, shape in self._weight_specs)
+            self.decoder = nn.Sequential(
+                nn.Linear(latent_dim, 64),
+                nn.SiLU(),
+                nn.Linear(64, total_out),
+            ).to(device)
+            # Zero-init final layer so initial weights start at 0 (preserving the Gaussian prior)
+            nn.init.zeros_(self.decoder[-1].weight)
+            nn.init.zeros_(self.decoder[-1].bias)
 
     # ------------------------------------------------------------------ setup
     @staticmethod
@@ -110,6 +131,12 @@ class LocalFactorizedModel(nn.Module):
     @property
     def N(self):
         return self.p["xyz"].shape[0]
+
+    def _per_prim_names(self):
+        if self.optimizer is not None:
+            return [g["name"] for g in self.optimizer.param_groups if g["name"] != "decoder"]
+        decoded = {name for name, _ in getattr(self, "_weight_specs", [])} if self.shared_decoder else set()
+        return [k for k in self.p if k not in decoded]
 
     def init_from_points(self, xyz: torch.Tensor, rgb: torch.Tensor, init_opacity=0.1):
         """xyz (N,3), rgb (N,3) in [0,1]. Scales from mean distance to 3 nearest neighbours."""
@@ -128,18 +155,23 @@ class LocalFactorizedModel(nn.Module):
             "opacity": torch.logit(torch.full((N, 1), init_opacity, device=dev)),
             "f_dc": RGB2SH(rgb.to(dev).float())[:, None, :],
             "f_rest": torch.zeros(N, n_sh, 3, device=dev),
-            # q: R^2 -> R^D ; k: R -> R^D. Last layers start tiny so pz starts as the Gaussian prior.
-            "qw1": torch.randn(N, 2, H, device=dev),
-            "qb1": torch.zeros(N, H, device=dev),
-            "qw2": torch.randn(N, H, D, device=dev) * 0.01,
-            "qb2": torch.zeros(N, D, device=dev),
-            "kw1": torch.randn(N, 1, H, device=dev) * 2.0,
-            "kb1": torch.randn(N, H, device=dev) * 0.5,
-            "kw2": torch.randn(N, H, D, device=dev) / math.sqrt(H),
-            "kb2": torch.zeros(N, D, device=dev),
         }
-        if self.color_uv:
-            init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
+        if self.shared_decoder:
+            init["z"] = torch.randn(N, self.latent_dim, device=dev) * 0.1
+        else:
+            init.update({
+                # q: R^2 -> R^D ; k: R -> R^D. Last layers start tiny so pz starts as the Gaussian prior.
+                "qw1": torch.randn(N, 2, H, device=dev),
+                "qb1": torch.zeros(N, H, device=dev),
+                "qw2": torch.randn(N, H, D, device=dev) * 0.01,
+                "qb2": torch.zeros(N, D, device=dev),
+                "kw1": torch.randn(N, 1, H, device=dev) * 2.0,
+                "kb1": torch.randn(N, H, device=dev) * 0.5,
+                "kw2": torch.randn(N, H, D, device=dev) / math.sqrt(H),
+                "kb2": torch.zeros(N, D, device=dev),
+            })
+            if self.color_uv:
+                init["cw"] = torch.zeros(N, H, 3, device=dev)    # colour varies with (u, v); starts constant
         if self.profile:
             init["profile"] = torch.zeros(N, 1, device=dev)  # beta = 2: starts as the Gaussian
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
@@ -161,7 +193,10 @@ class LocalFactorizedModel(nn.Module):
         return quat_to_rotmat(self.p["rotation"])
 
     def num_params(self):
-        return sum(v.numel() for v in self.p.values())
+        n = sum(self.p[k].numel() for k in self._per_prim_names())
+        if self.shared_decoder:
+            n += sum(p.numel() for p in self.decoder.parameters())
+        return n
 
     def oneup_sh(self):
         self.active_sh_degree = min(self.active_sh_degree + 1, self.max_sh_degree)
@@ -220,6 +255,7 @@ class LocalFactorizedModel(nn.Module):
         """tau = dt * sum_s sigma(x_s) for each (ray, primitive) pair; x (P,S,3), dt (P,).
         backend "triton" uses the fused kernels in gaussian_renderer/factorized_kernels.py (exact attention
         only; see docs/kernels.md); "torch" uses density() below. Both give the same values and gradients."""
+        self.sync_decoded_weights()
         if self.backend == "triton" and self.attention == "exact":
             from gaussian_renderer.factorized_kernels import optical_depth_triton
             rho = -torch.log1p(-self.opacities().clamp(max=0.999)).squeeze(-1)
@@ -281,12 +317,16 @@ class LocalFactorizedModel(nn.Module):
     # ----------------------------------------------------------- optimizer
     def setup_optimizer(self, lrs: dict):
         groups = [{"params": [self.p[n]], "lr": lrs[n], "name": n} for n in self.p]
+        if self.shared_decoder:
+            groups.append({"params": list(self.decoder.parameters()), "lr": lrs["decoder"], "name": "decoder"})
         self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
 
     def _replace_params(self, new: dict, keep_mask=None):
         """Swap per-primitive tensors, carrying Adam moments over (zeros for new rows)."""
         for group in self.optimizer.param_groups:
             name = group["name"]
+            if name == "decoder":
+                continue
             old = group["params"][0]
             state = self.optimizer.state.pop(old, None)
             param = nn.Parameter(new[name].contiguous().requires_grad_(True))
@@ -343,9 +383,10 @@ class LocalFactorizedModel(nn.Module):
             cand &= avg > 0
             big = self.scales().max(-1).values > percent_dense * scene_extent
             clone, split = cand & ~big, cand & big
+            per_prim = self._per_prim_names()
             new = {}
             # clones: exact copies
-            for n in self.p:
+            for n in per_prim:
                 new[n] = [self.p[n].detach(), self.p[n].detach()[clone]]
             # splits: two children sampled inside the parent, parent removed below
             if split.any():
@@ -354,7 +395,7 @@ class LocalFactorizedModel(nn.Module):
                 R = self.rotmats()[si]
                 for _ in range(2):
                     off = torch.bmm(R, (torch.randn_like(s) * s)[..., None]).squeeze(-1)
-                    for n in self.p:
+                    for n in per_prim:
                         v = self.p[n].detach()[si]
                         if n == "xyz":
                             v = v + off
@@ -379,7 +420,7 @@ class LocalFactorizedModel(nn.Module):
 
     @torch.no_grad()
     def _prune(self, keep):
-        self._replace_params({n: self.p[n].detach()[keep] for n in self.p}, keep_mask=keep)
+        self._replace_params({n: self.p[n].detach()[keep] for n in self._per_prim_names()}, keep_mask=keep)
 
     @torch.no_grad()
     def reset_opacity(self, value=0.01):
@@ -397,21 +438,37 @@ class LocalFactorizedModel(nn.Module):
 
     # ---------------------------------------------------------------- io
     def state(self):
-        return {"p": {k: v.detach().cpu() for k, v in self.p.items()},
+        return {"p": {k: self.p[k].detach().cpu() for k in self._per_prim_names()},
+                "decoder": self.decoder.state_dict() if self.shared_decoder else None,
                 "active_sh_degree": self.active_sh_degree,
                 "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
                                num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv,
-                               profile=self.profile),
+                               profile=self.profile, shared_decoder=self.shared_decoder,
+                               latent_dim=self.latent_dim),
                 "omega": getattr(self, "omega", None)}
 
     @classmethod
     def from_state(cls, st, device="cuda"):
         m = cls(device=device, **st["config"])
         m.p = {k: nn.Parameter(v.to(device)) for k, v in st["p"].items()}
+        if m.shared_decoder and st.get("decoder") is not None:
+            m.decoder.load_state_dict(st["decoder"])
         m.active_sh_degree = st["active_sh_degree"]
         m.min_scale = st.get("min_scale", 0.0)
         if st.get("omega") is not None:
             m.omega = st["omega"].to(device)
         m._reset_stats(m.N)
         return m
+
+    # ---------------------------------------------------------------- shared decoder
+    def sync_decoded_weights(self):
+        """When shared_decoder=True, populate self.p['qw1'..] views from self.p['z'] for downstream renderers."""
+        if not self.shared_decoder:
+            return
+        flat = self.decoder(self.p["z"])
+        offset = 0
+        for name, shape in self._weight_specs:
+            numel = math.prod(shape)
+            self.p[name] = flat[:, offset:offset + numel].view(-1, *shape)
+            offset += numel
