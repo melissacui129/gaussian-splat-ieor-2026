@@ -115,9 +115,16 @@ class LocalFactorizedModel(nn.Module):
                 nn.SiLU(),
                 nn.Linear(64, total_out),
             ).to(device)
-            # Small random init so d(decoder)/dz != 0 from step 0
-            nn.init.normal_(self.decoder[-1].weight, std=0.01)
+            nn.init.zeros_(self.decoder[-1].weight)
             nn.init.zeros_(self.decoder[-1].bias)
+            # Only initialize k_net slices randomly so d(decoder)/dz != 0 from step 0,
+            # while qw2 and cw stay 0 to preserve the Gaussian + constant-color prior
+            offset = 0
+            for name, shape in self._weight_specs:
+                numel = math.prod(shape)
+                if name in ("kw1", "kb1", "kw2"):
+                    nn.init.normal_(self.decoder[-1].weight[offset:offset + numel], std=0.05)
+                offset += numel
 
     # ------------------------------------------------------------------ setup
     @staticmethod
