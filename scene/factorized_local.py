@@ -43,6 +43,12 @@ codes are N(0, 1) and each block of W has std sigma_block / sqrt(C), so every pr
 same distribution as with private weights (sigma: qw1 1, qw2 0.01, kw1 2, kb1 0.5, kw2 1/sqrt(H), rest 0).
 The renderers receive the decoded weights, so the kernels are unchanged; gradients reach c_i, W and b
 through PyTorch. Densification copies codes as it copied networks.
+
+Optional shared view-dependent colour (code_sh=True, needs code_dim > 0, 2026-12-11, to shrink the primitive
+further): the 45 higher-order SH coefficients (f_rest, degree 1-3) are no longer stored per primitive but
+decoded from the same code by a second shared linear map, f_rest_i = sh_b + c_i @ sh_w (both start at zero, so
+colour starts view-independent as with zero f_rest). The base colour f_dc stays per primitive. This takes the
+primitive from 68 to 23 stored numbers (code_dim = 8, profile on); 3DGS stores 59.
 """
 import math
 import torch
@@ -86,8 +92,10 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 class LocalFactorizedModel(nn.Module):
     def __init__(self, sh_degree=3, d_qk=16, hidden=16, num_z_bins=32,
                  attention="exact", num_features=32, device="cuda", color_uv=False, profile=False,
-                 code_dim=0):
+                 code_dim=0, code_sh=False):
         super().__init__()
+        assert not code_sh or code_dim > 0, "code_sh needs code_dim > 0"
+        self.code_sh = code_sh
         self.color_uv = color_uv
         self.profile = profile
         self.code_dim = code_dim          # > 0: network weights decoded from per-primitive codes (see top)
@@ -170,6 +178,10 @@ class LocalFactorizedModel(nn.Module):
             init["code"] = torch.randn(N, C, device=dev)
             self.shared = {"dec_w": nn.Parameter(torch.randn(C, std.numel(), device=dev) * std),
                            "dec_b": nn.Parameter(torch.zeros(std.numel(), device=dev))}
+            if self.code_sh:                                 # view-dependent colour decoded from the code too
+                del init["f_rest"]
+                self.shared["sh_w"] = nn.Parameter(torch.zeros(C, n_sh * 3, device=dev))
+                self.shared["sh_b"] = nn.Parameter(torch.zeros(n_sh * 3, device=dev))
         self.p = {k: nn.Parameter(v.contiguous().requires_grad_(True)) for k, v in init.items()}
         self._reset_stats(N)
 
@@ -192,6 +204,12 @@ class LocalFactorizedModel(nn.Module):
             out[n] = flat[:, i:i + k].reshape((-1,) + shapes[n]).contiguous()
             i += k
         return out
+
+    def sh_rest(self):
+        """(N, n_sh, 3) higher-order SH coefficients: stored, or decoded from the codes (code_sh)."""
+        if not self.code_sh:
+            return self.p["f_rest"]
+        return torch.addmm(self.shared["sh_b"], self.p["code"], self.shared["sh_w"]).reshape(self.N, -1, 3)
 
     # ------------------------------------------------------------ properties
     def scales(self):
@@ -389,8 +407,13 @@ class LocalFactorizedModel(nn.Module):
             if n_drop > 0:
                 score = self.opacities().squeeze(-1).clone()
                 score[avg.topk(min(n_cand, self.N)).indices] = float("inf")     # never drop a candidate
-                drop[score.topk(n_drop, largest=False).indices] = True
-                room = max(room, 0) + n_drop
+                # only non-candidates can be dropped: when nearly every primitive is a candidate, fewer than
+                # n_drop remain, and dropping a candidate that is then split removed it twice in the count
+                # below, so the budget was exceeded (by 1-4 primitives at 2%, ~10% at 10%; fixed 2026-12-11)
+                n_drop = min(n_drop, int(torch.isfinite(score).sum()))
+                if n_drop > 0:
+                    drop[score.topk(n_drop, largest=False).indices] = True
+                    room = max(room, 0) + n_drop
         if n_cand > 0 and room > 0 and (avg > 0).any():
             n_cand = min(n_cand, room)
             cand = torch.zeros(self.N, dtype=torch.bool, device=self.device)
@@ -430,6 +453,10 @@ class LocalFactorizedModel(nn.Module):
             keep &= self.max_radii <= max_screen_size
         if keep.sum() < self.N and keep.any():
             self._prune(keep)
+        if self.N > max_prims:            # hard guarantee of the budget: drop the most transparent extras
+            keep = torch.ones(self.N, dtype=torch.bool, device=self.device)
+            keep[self.opacities().squeeze(-1).topk(self.N - max_prims, largest=False).indices] = False
+            self._prune(keep)
         self._reset_stats(self.N)
 
     @torch.no_grad()
@@ -457,7 +484,8 @@ class LocalFactorizedModel(nn.Module):
                 "min_scale": self.min_scale,
                 "config": dict(sh_degree=self.max_sh_degree, d_qk=self.d_qk, hidden=self.hidden,
                                num_z_bins=self.K, attention=self.attention, color_uv=self.color_uv,
-                               profile=self.profile, code_dim=self.code_dim),
+                               profile=self.profile, code_dim=self.code_dim,
+                               code_sh=self.code_sh),
                 "shared": {k: v.detach().cpu() for k, v in self.shared.items()},
                 "omega": getattr(self, "omega", None)}
 

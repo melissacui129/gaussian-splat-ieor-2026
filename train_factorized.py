@@ -254,6 +254,23 @@ def main():
                     help="> 0: each primitive stores a code of this size and one shared linear decoder makes "
                          "its network weights (scene/factorized_local.py); 0: private weights")
     ap.add_argument("--code_lr", type=float, default=5e-3, help="per-primitive codes (--code_dim)")
+    ap.add_argument("--code_sh", action="store_true",
+                    help="decode the higher-order SH coefficients (view-dependent colour, 45 numbers) from the "
+                         "per-primitive code with a shared linear map instead of storing them (needs --code_dim); "
+                         "2026-12-11")
+    ap.add_argument("--sh_dec_lr", type=float, default=2.5e-5,
+                    help="shared SH decoder (--code_sh); one step moves every decoded coefficient by about "
+                         "lr * |code|_1 ~ 6 lr, so 2.5e-5 is close to 3DGS's f_rest rate 1.25e-4")
+    ap.add_argument("--noise_lr", type=float, default=0.0,
+                    help="> 0: after every step, perturb positions as in 3DGS-MCMC (Kheradmand et al. 2024): "
+                         "x += Sigma @ eps * noise_lr * position_lr * sigmoid(100 (0.005 - opacity)), eps ~ N(0, I), "
+                         "Sigma = R S^2 R^T, so nearly transparent primitives explore and opaque ones stay; MCMC uses "
+                         "5e5. Paused within --relocate_gap after an opacity reset (every opacity is low then). "
+                         "2026-12-11")
+    ap.add_argument("--opacity_reg", type=float, default=0.0,
+                    help="loss += this * mean opacity (3DGS-MCMC: 0.01); 2026-12-11")
+    ap.add_argument("--scale_reg", type=float, default=0.0,
+                    help="loss += this * mean primitive scale (3DGS-MCMC: 0.01); 2026-12-11")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--schedule_scale", type=float, default=1.0,
@@ -304,7 +321,7 @@ def main():
         raise SystemExit("--profile needs --renderer tiles, --backend cuda (or torch) and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev, color_uv=args.color_uv,
-                                 profile=args.profile, code_dim=args.code_dim)
+                                 profile=args.profile, code_dim=args.code_dim, code_sh=args.code_sh)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -331,6 +348,7 @@ def main():
     lrs["cw"] = args.color_lr
     lrs["profile"] = args.profile_lr
     lrs.update(code=args.code_lr, dec_w=args.attn_lr, dec_b=args.attn_lr)   # --code_dim only
+    lrs.update(sh_w=args.sh_dec_lr, sh_b=args.sh_dec_lr)                     # --code_sh only
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -412,6 +430,10 @@ def main():
             gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
         pred, gtp = img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]
         loss = (1 - args.lambda_dssim) * l1_loss(pred, gtp) + args.lambda_dssim * (1 - ssim(pred, gtp))
+        if args.opacity_reg:
+            loss = loss + args.opacity_reg * model.opacities().mean()
+        if args.scale_reg:
+            loss = loss + args.scale_reg * model.scales().mean()
         model.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if it < densify_until:
@@ -422,6 +444,13 @@ def main():
             else:
                 model.add_densification_stats(st["hit_prims"], radii=st["radii"])
         model.optimizer.step()
+        if args.noise_lr > 0 and relocate_allowed(it):
+            with torch.no_grad():     # 3DGS-MCMC position noise (see --noise_lr)
+                R, sc = model.rotmats(), model.scales()
+                cov = R @ torch.diag_embed(sc * sc) @ R.transpose(1, 2)
+                gate = torch.sigmoid(100.0 * (0.005 - model.opacities()))                 # (N,1)
+                eps = torch.randn_like(model.p["xyz"]) * gate * (args.noise_lr * xyz_lr(it))
+                model.p["xyz"].add_(torch.bmm(cov, eps[..., None]).squeeze(-1))
 
         # 3DGS schedule (train.py): densify every interval after densify_from, until densify_until;
         # world-size (and optional screen-size) pruning only after the first opacity reset
@@ -469,7 +498,7 @@ def main():
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
                width=test[0]["cam"].W, height=test[0]["cam"].H, culling_check_max_abs_diff=diff,
                gpu=torch.cuda.get_device_name(), hidden=args.hidden, d_qk=args.d_qk, z_bins=args.z_bins,
-               samples=args.samples, code_dim=args.code_dim,
+               samples=args.samples, code_dim=args.code_dim, code_sh=args.code_sh,
                shared_parameters=sum(v.numel() for v in model.shared.values()))
     if model.profile:                 # distribution of the learned 2D-profile exponents
         b = model.betas().detach()

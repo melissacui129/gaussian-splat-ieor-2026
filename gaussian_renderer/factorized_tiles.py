@@ -51,7 +51,7 @@ PB_FWD = 64                 # pixels per forward program (a quarter tile)
 def prepare(model, cam):
     """Per-primitive tensors (differentiable) and per-tile depth-sorted primitive lists (constant)."""
     rho = -torch.log1p(-model.opacities().clamp(max=0.999)).squeeze(-1)
-    feats = torch.cat([model.p["f_dc"], model.p["f_rest"]], 1).transpose(1, 2)          # (N,3,16)
+    feats = torch.cat([model.p["f_dc"], model.sh_rest()], 1).transpose(1, 2)          # (N,3,16)
     dirs = model.p["xyz"] - cam.center
     dirs = dirs / dirs.norm(dim=-1, keepdim=True)
     color = (eval_sh(model.active_sh_degree, feats, dirs) + 0.5).clamp_min(0)          # (N,3)
@@ -655,3 +655,85 @@ def render_full(model, cam, bg, samples=8, jitter=0.0, backend="triton", precisi
     fn = render_tiles_triton if backend == "triton" else render_tiles_torch
     kw = dict(precision=precision) if backend == "triton" else {}
     return fn(prim, tile_prims, ranges, tiles_xy, cam, bg, samples, jitter, **kw)
+
+
+# --------------------------------------------------------------------------------------------
+# Inference-only preparation (added 2026-12-11)
+# --------------------------------------------------------------------------------------------
+# For a trained (fixed) model, everything prepare() computes except the SH colour and the tile lists is
+# the same for every view: opacity -> rho, rotations, scales, the per-primitive networks decoded from the
+# codes, the k-grid, the folded A / c, the profile exponents, and the 8 world-space box-corner offsets.
+# prepare_static() computes them once; prepare_fast() then does only the per-view work, with one sort of
+# (tile, depth rank) keys instead of two stable sorts. The result is identical to prepare(): same tensors,
+# same tile lists in the same order (checked in scripts/bench_render.py --check).
+_CORNER_SIGNS = [[i, j, k] for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)]
+
+
+@torch.no_grad()
+def prepare_static(model):
+    nt = model.nets()
+    kg = model.k_grid(nt)
+    R, s = model.rotmats(), model.scales()
+    st = dict(mu=model.p["xyz"].detach(), R=R.reshape(-1, 9), s=s,
+              rho=-torch.log1p(-model.opacities().clamp(max=0.999)).squeeze(-1),
+              w1=nt["qw1"], b1=nt["qb1"], w2=nt["qw2"], b2=nt["qb2"], kg=kg)
+    st["A"] = torch.bmm(nt["qw2"], kg.transpose(1, 2)).contiguous()
+    st["c"] = (torch.bmm(nt["qb2"][:, None, :], kg.transpose(1, 2)).squeeze(1) + _prior(st)).contiguous()
+    if getattr(model, "color_uv", False):
+        st["cw"] = nt["cw"]
+    if getattr(model, "profile", False):
+        st["beta"] = model.betas()
+    signs = torch.tensor(_CORNER_SIGNS, dtype=torch.float32, device=s.device)
+    st["_corner_off"] = torch.einsum("nij,nkj->nki", R, signs[None, :, :] * (3.0 * s)[:, None, :])   # (N,8,3)
+    st["_feats"] = torch.cat([model.p["f_dc"], model.sh_rest()], 1).transpose(1, 2).contiguous()
+    st["_sh_degree"] = model.active_sh_degree
+    return st
+
+
+@torch.no_grad()
+def prepare_fast(static, cam, near=0.01):
+    mu = static["mu"]
+    N = mu.shape[0]
+    prim = {k: v for k, v in static.items() if not k.startswith("_")}
+    dirs = mu - cam.center
+    dirs = dirs / dirs.norm(dim=-1, keepdim=True)
+    prim["color"] = (eval_sh(static["_sh_degree"], static["_feats"], dirs) + 0.5).clamp_min(0)
+    # screen rectangles: same arithmetic as factorized_splat._tile_rects
+    pc = (mu[:, None, :] + static["_corner_off"]) @ cam.R + cam.T
+    z = pc[..., 2]
+    vis = (z > near).any(1)
+    straddle = (z <= near).any(1)
+    zc = z.clamp_min(near)
+    px = cam.fx * pc[..., 0] / zc + cam.W / 2
+    py = cam.fy * pc[..., 1] / zc + cam.H / 2
+    x0 = torch.where(straddle, torch.zeros_like(px[:, 0]), px.amin(1))
+    x1 = torch.where(straddle, torch.full_like(px[:, 0], cam.W), px.amax(1))
+    y0 = torch.where(straddle, torch.zeros_like(py[:, 0]), py.amin(1))
+    y1 = torch.where(straddle, torch.full_like(py[:, 0], cam.H), py.amax(1))
+    ntx, nty = math.ceil(cam.W / TILE), math.ceil(cam.H / TILE)
+    tx0 = (x0 / TILE).floor().clamp(min=-1, max=1e6).long().clamp(0, ntx - 1)
+    tx1 = (x1 / TILE).floor().clamp(min=-1, max=1e6).long().clamp(0, ntx - 1)
+    ty0 = (y0 / TILE).floor().clamp(min=-1, max=1e6).long().clamp(0, nty - 1)
+    ty1 = (y1 / TILE).floor().clamp(min=-1, max=1e6).long().clamp(0, nty - 1)
+    prim["radii"] = torch.where(vis, 0.5 * torch.maximum(x1 - x0, y1 - y0), torch.zeros_like(x0))
+    keep = vis & (tx0 <= tx1) & (ty0 <= ty1)
+    pid = keep.nonzero().squeeze(-1)
+    tx0, tx1, ty0, ty1 = tx0[pid], tx1[pid], ty0[pid], ty1[pid]
+    w, h = tx1 - tx0 + 1, ty1 - ty0 + 1
+    cnt = w * h
+    total = int(cnt.sum())
+    tp = pid.repeat_interleave(cnt, output_size=total)
+    k = torch.arange(total, device=mu.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt,
+                                                                        output_size=total)
+    ww = w.repeat_interleave(cnt, output_size=total)
+    tile = (ty0.repeat_interleave(cnt, output_size=total) + k // ww) * ntx + \
+        tx0.repeat_interleave(cnt, output_size=total) + k % ww
+    depth = (mu @ cam.R + cam.T)[:, 2]
+    rank = torch.empty(N, dtype=torch.int64, device=mu.device)
+    rank[torch.argsort(depth, stable=True)] = torch.arange(N, device=mu.device)
+    order = torch.argsort(tile * N + rank[tp])          # keys are unique: (tile, depth rank, ties by index)
+    tile_prims = tp[order].contiguous()
+    counts = torch.bincount(tile[order], minlength=ntx * nty)
+    ranges = torch.zeros(ntx * nty + 1, dtype=torch.int64, device=mu.device)
+    ranges[1:] = torch.cumsum(counts, 0)
+    return prim, tile_prims, ranges, (ntx, nty)
