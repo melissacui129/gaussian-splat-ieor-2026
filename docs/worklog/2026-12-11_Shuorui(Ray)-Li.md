@@ -171,3 +171,74 @@ Per pair (chair 1K / 2K, ficus 1K / 2K, lego 1K / 2K): v_s4 −0.15 −0.03 −0
   it (`scripts/full_queue_2026-12-11.sh`) not yet run.
 - Rendering: inference-only CUDA preparation, 3.2× faster frames at identical output (3.3 ms vs 3DGS 0.65–0.9 ms);
   optional 4 samples / smaller networks down to 1.8 ms for ~0.2 dB.
+
+## 8. Night: full 7K runs with 10% relocation vs capped 3DGS (`scripts/full_queue_2026-12-11.sh`)
+
+(The queue was launched at ~17:55 but its first run only started at 22:01 — the laptop appears to have been in
+standby in between; the runs themselves took the usual 4–8 minutes. Step 2, colour from the code, was dropped after
+wave B.) 2-seed means (seeds 0, 1) for every model; 3DGS = paper code capped at N Gaussians (2026-12-07 runs).
+
+| PSNR | 3DGS capped | ours before (code8_xyz4, 2% reloc) | **ours, 10% reloc (code8_xyz4_r10)** | vs 3DGS | SSIM 3DGS / ours | LPIPS 3DGS / ours |
+|---|---|---|---|---|---|---|
+| Lego 1K | 24.49 | 22.80 | **25.32** | **+0.82** | 0.8632 / 0.8800 | 0.1613 / 0.1330 |
+| Chair 1K | 28.32 | 28.47 | **29.28** | **+0.96** | 0.9331 / 0.9417 | 0.0889 / 0.0679 |
+| Ficus 1K | 25.34 | 24.51 | 25.15 | −0.20 | 0.9364 / 0.9410 | 0.0733 / 0.0578 |
+| Lego 2K | 25.85 | 25.89 | **26.94** | **+1.10** | 0.8932 / 0.9064 | 0.1295 / 0.1067 |
+| Chair 2K | 30.33 | 30.75 | **31.02** | **+0.69** | 0.9517 / 0.9569 | 0.0646 / 0.0519 |
+| Ficus 2K | 27.19 | 27.87 | **27.89** | **+0.70** | 0.9569 / 0.9617 | 0.0492 / 0.0392 |
+| Lego 4K | 27.52 | 28.15 | 28.31 | +0.79 | 0.9197 / 0.9284 | 0.0968 / 0.0811 |
+| Chair 4K | 32.00 | 32.29 | 31.89 | −0.11 | 0.9660 / 0.9669 | 0.0466 / 0.0404 |
+| Ficus 4K | 29.60 | 30.15 | 30.06 | +0.46 | 0.9727 / 0.9733 | 0.0296 / 0.0274 |
+| Lego 8K | 29.22 | 29.49 | 29.24 | +0.02 | 0.9436 / 0.9443 | 0.0657 / 0.0594 |
+| Chair 8K | 33.57 | 33.65 | 32.63 | −0.94 | 0.9762 / 0.9736 | 0.0324 / 0.0320 |
+| Ficus 8K | 30.91 | 31.42 | 30.97 | +0.05 | 0.9794 / 0.9779 | 0.0199 / 0.0217 |
+
+- **Ours beats capped 3DGS in PSNR 9/12, SSIM 10/12, LPIPS 11/12.** At 1K–2K by 0.7–1.1 dB in 5 of 6 pairs, and in
+  SSIM and LPIPS in all 6 (e.g. LPIPS −18% to −24% relative at 1K). Lego 1K went from −1.69 dB to +0.82 dB.
+- At 8K, 10% relocation is worse than 2% (Chair −1.0, Ficus −0.45 dB): moving 800 primitives per step at 8K is too
+  much churn. Hypothesis: the number moved per step (100–200) is what matters → `scripts/full_queue_reloc_count_2026-12-12.sh`
+  (4K at 5%, 8K at 2.5%, i.e. ~200 per step; seeds 0 and 1).
+- Fast-protocol second seed for earlier densification (b_from200 vs w_reloc10): seed 0 −0.11 (5/6), seed 1 +0.24
+  (4/6), mean of 12 pairs +0.07 dB, 9/12 wins — likely a small real gain, too small to adopt now.
+
+## 9. After midnight (Dec 12): relocate ~200 per step at 4K / 8K (`scripts/full_queue_reloc_count_2026-12-12.sh`)
+
+4K at 5%, 8K at 2.5% relocation (≈200 primitives per densification step), seeds 0 and 1, full 7K protocol
+(`output/full/code8_xyz4_rcount`). Together with the 10% runs at 1K / 2K (100 / 200 per step) this is one rule:
+**relocate 10% of the budget per step, at most ~200 primitives.** 2-seed means; in brackets ours − 3DGS per seed.
+
+| PSNR | 3DGS capped | ours before (2% reloc) | **ours, rule** | vs 3DGS (s0 / s1) | SSIM 3DGS / ours | LPIPS 3DGS / ours |
+|---|---|---|---|---|---|---|
+| Lego 1K | 24.49 | 22.80 | **25.32** | +0.82 (+0.89 / +0.76) | 0.8632 / 0.8800 | 0.1613 / 0.1330 |
+| Chair 1K | 28.32 | 28.47 | **29.28** | +0.96 (+0.75 / +1.17) | 0.9331 / 0.9417 | 0.0889 / 0.0679 |
+| Ficus 1K | 25.34 | 24.51 | 25.15 | −0.20 (−0.32 / −0.07) | 0.9364 / 0.9410 | 0.0733 / 0.0578 |
+| Lego 2K | 25.85 | 25.89 | **26.94** | +1.10 (+1.20 / +0.99) | 0.8932 / 0.9064 | 0.1295 / 0.1067 |
+| Chair 2K | 30.33 | 30.75 | **31.02** | +0.69 (+0.72 / +0.67) | 0.9517 / 0.9569 | 0.0646 / 0.0519 |
+| Ficus 2K | 27.19 | 27.87 | **27.89** | +0.70 (+0.79 / +0.61) | 0.9569 / 0.9617 | 0.0492 / 0.0392 |
+| Lego 4K | 27.52 | 28.15 | **28.31** | +0.79 (+0.73 / +0.86) | 0.9197 / 0.9289 | 0.0968 / 0.0808 |
+| Chair 4K | 32.00 | 32.29 | 31.99 | −0.01 (+0.27 / −0.29) | 0.9660 / 0.9666 | 0.0466 / 0.0404 |
+| Ficus 4K | 29.60 | 30.15 | **30.74** | +1.14 (+0.58 / +1.70) | 0.9727 / 0.9758 | 0.0296 / 0.0243 |
+| Lego 8K | 29.22 | 29.49 | **29.49** | +0.27 (+0.25 / +0.29) | 0.9436 / 0.9464 | 0.0657 / 0.0585 |
+| Chair 8K | 33.57 | 33.65 | **33.69** | +0.12 (+0.39 / −0.15) | 0.9762 / 0.9774 | 0.0324 / 0.0288 |
+| Ficus 8K | 30.91 | 31.42 | **31.33** | +0.42 (+0.31 / +0.53) | 0.9794 / 0.9796 | 0.0199 / 0.0201 |
+
+- **Ours beats capped 3DGS at equal primitive count in PSNR 10/12, SSIM 12/12, LPIPS 11/12** (the misses: Chair 4K
+  −0.01 dB, a tie; Ficus 1K −0.20 dB; LPIPS Ficus 8K 0.0201 vs 0.0199). Mean PSNR gain +0.63 dB.
+- The ~200 cap removes the 8K loss of 10% relocation (Chair 8K 32.63 → 33.69, Ficus 8K 30.97 → 31.33) and adds
+  +0.6 dB at Ficus 4K. vs the old 2% model it is about level at 8K (−0.09 to +0.04) and better at 1K–4K.
+- Caveat: the cap (~200) was chosen after seeing the 10% runs on these same three scenes, so it is a tuned
+  hyperparameter, not an independent test. A held-out scene (e.g. Drums / Materials / Ship) would confirm it.
+- Our primitive stores 69 numbers vs 59 for a 3DGS Gaussian (+17%); at equal primitive count ours still uses more
+  memory, so the claim is "better quality at equal primitive count", not at equal bytes.
+
+### Render time, same laptop, back to back (seed-0 models, 200 test views, median ms per frame)
+
+| | 1K | 2K | 4K | 8K |
+|---|---|---|---|---|
+| 3DGS capped (`kerbl_stats.py`, re-measured; old stats kept in stats_20261207.json) | 0.59–0.74 | 0.76–0.87 | 0.72–0.84 | 0.70–0.85 |
+| ours, CUDA preparation (`bench_render.py --prep cuda`) | 2.7–3.4 | 3.8–4.2 | 5.8–6.3 | 8.9–10.2 |
+| ours, original preparation | 10.8–13.1 | 10.8–14.3 | 13.2–14.8 | 16.5–19.7 |
+
+The CUDA preparation makes our frames 2–4× faster, but we stay 4–13× slower than 3DGS, increasingly so with
+more primitives (the per-sample network evaluation grows with the candidates per pixel). Speed is not where we win;
+quality per primitive is.

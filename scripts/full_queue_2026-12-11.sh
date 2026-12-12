@@ -6,6 +6,10 @@
 #   2. the same with view-dependent colour decoded from the code (--code_sh, 25 instead of 69 numbers per primitive),
 #      seed 0, 1K-8K: the equal-memory comparison
 #   3. step 1 with seed 1
+#   (evening update: step 2 dropped -- colour from the code lost 0.7 dB at 10% relocation in the fast screen, see
+#   the worklog; instead, after step 3:)
+#   4. fast protocol, seed 1: base (w_reloc10) and earlier densification (b_from200, +0.05-0.14 dB on 5 of 6 pairs
+#      with seed 0) at 1K / 2K, to see whether that gain survives a second seed
 # A run that dies is retried once; stderr -> output/full_queue_1211.err
 #   PY=/path/to/python RELOC=0.10 SHLR=1e-4 bash scripts/full_queue_2026-12-11.sh > output/full_queue_1211.log 2>&1
 export PY=${PY:-python}
@@ -31,6 +35,10 @@ full() {   # name seed budgets extra
 BEST="--hidden 8 --d_qk 8 --z_bins 16 --relocate_frac $RELOC --relocate_gap 500 --profile --code_dim 8 --xyz_lr_scale 4"
 TAG=r$(awk "BEGIN{print int($RELOC * 100)}")
 full code8_xyz4_$TAG 0 "1000 2000 4000 8000" "$BEST"
-full code8_xyz4_${TAG}_codesh 0 "1000 2000 4000 8000" "$BEST --code_sh --sh_dec_lr $SHLR"
 full code8_xyz4_$TAG 1 "1000 2000 4000 8000" "$BEST"
+for v in "w_reloc10|" "b_from200|--densify_from 200"; do
+    echo "== fast seed 1 ${v%%|*} ($(date +%H:%M))"
+    NAME=${v%%|*} SEEDS=1 BUDGETS="1000 2000" EXTRA="$BEST ${v#*|}" bash scripts/run_fast.sh > /dev/null 2>> $ERR ||
+        echo "FAILED fast seed 1 ${v%%|*}"
+done
 echo "QUEUE DONE ($(date +%H:%M))"
