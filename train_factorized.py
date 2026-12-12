@@ -217,6 +217,13 @@ def main():
     ap.add_argument("--relocate_frac", type=float, default=0.0,
                     help="at a full budget, remove up to this fraction of the lowest-opacity primitives at each "
                          "densification step to make room for the highest-gradient candidates (not in 3DGS)")
+    ap.add_argument("--relocate_max", type=int, default=0,
+                    help="cap on the number of primitives relocated per densification step (0: no cap); "
+                         "the fraction used is min(relocate fraction, relocate_max / N). 2026-12-12")
+    ap.add_argument("--relocate_decay", choices=["none", "linear", "cosine"], default="none",
+                    help="decay the relocation fraction over training from --relocate_frac (at densify_from) to "
+                         "--relocate_frac_end (at the last iteration). 2026-12-12")
+    ap.add_argument("--relocate_frac_end", type=float, default=0.0)
     ap.add_argument("--relocate_gap", type=int, default=0,
                     help="no relocation for this many iterations after an opacity reset (scaled by "
                          "--schedule_scale): right after a reset every opacity is ~0.01, so 'lowest opacity' "
@@ -387,6 +394,18 @@ def main():
 
     densify_until = int(args.densify_until * args.iterations)
 
+    def relocate_frac_at(it):
+        """Relocation fraction at the densification step of iteration `it`: --relocate_frac, decayed over
+        training to --relocate_frac_end (--relocate_decay), then capped at --relocate_max primitives."""
+        f = args.relocate_frac
+        if args.relocate_decay != "none":
+            p = min(max((it - args.densify_from) / max(args.iterations - args.densify_from, 1), 0.0), 1.0)
+            w = 1.0 - p if args.relocate_decay == "linear" else 0.5 * (1.0 + math.cos(math.pi * p))
+            f = args.relocate_frac_end + (args.relocate_frac - args.relocate_frac_end) * w
+        if args.relocate_max:
+            f = min(f, (args.relocate_max + 0.5) / max(model.N, 1))   # +0.5: int(f * N) == relocate_max
+        return f
+
     def relocate_allowed(it):
         """False within --relocate_gap iterations after the last opacity reset before `it` (resets happen
         after the densification step of their iteration, at densify_from with a white background and at
@@ -462,7 +481,7 @@ def main():
                                     grad_threshold=args.densify_grad_threshold
                                     if args.densify_rule == "threshold" else None,
                                     max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None,
-                                    relocate_frac=args.relocate_frac if relocate_allowed(it) else 0.0)
+                                    relocate_frac=relocate_frac_at(it) if relocate_allowed(it) else 0.0)
             if it % 500 == 0 or model.N != n_before:
                 log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
         if it < densify_until and args.opacity_reset_interval and (
@@ -499,6 +518,8 @@ def main():
                width=test[0]["cam"].W, height=test[0]["cam"].H, culling_check_max_abs_diff=diff,
                gpu=torch.cuda.get_device_name(), hidden=args.hidden, d_qk=args.d_qk, z_bins=args.z_bins,
                samples=args.samples, code_dim=args.code_dim, code_sh=args.code_sh,
+               relocate_frac=args.relocate_frac, relocate_max=args.relocate_max,
+               relocate_decay=args.relocate_decay, relocate_frac_end=args.relocate_frac_end,
                shared_parameters=sum(v.numel() for v in model.shared.values()))
     if model.profile:                 # distribution of the learned 2D-profile exponents
         b = model.betas().detach()
