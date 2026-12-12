@@ -102,3 +102,27 @@ the budget at which ours reaches the same PSNR / LPIPS (scratch script `match.py
 - The saving shrinks with budget on Lego (none left at 16K) and Chair; Ficus PSNR is the exception (0.46× at 16K).
 - In stored numbers per primitive ours is 69 vs 59 (+17%), so in bytes the saving is smaller (e.g. 0.63× primitives
   ≈ 0.74× numbers).
+
+## 4. Cosine decay from 20%, full 7K protocol at 4K / 8K (seeds 0 and 1)
+
+`scripts/full_queue_cos20_2026-12-12.sh` (`--relocate_frac 0.20 --relocate_decay cosine`, no count cap),
+10:01–11:28, `output/full/code8_xyz4_cos20`. 2-seed means; cap = the ~200 rule (`output/full/code8_xyz4_rcount`).
+
+| | 3DGS | cap rule | **cosine-20** | cos − cap (s0 / s1) | cos − 3DGS | SSIM 3DGS / cap / cos | LPIPS 3DGS / cap / cos |
+|---|---|---|---|---|---|---|---|
+| Lego 4K | 27.52 | 28.31 | **28.49** | +0.18 (+0.22 / +0.13) | +0.97 | 0.9197 / 0.9289 / 0.9291 | 0.0968 / 0.0808 / 0.0806 |
+| Chair 4K | 32.00 | 31.99 | **32.43** | +0.44 (+0.42 / +0.46) | +0.43 | 0.9660 / 0.9666 / 0.9681 | 0.0466 / 0.0404 / 0.0389 |
+| Ficus 4K | 29.60 | 30.74 | 30.50 | −0.24 (−0.42 / −0.06) | +0.90 | 0.9727 / 0.9758 / 0.9754 | 0.0296 / 0.0243 / 0.0252 |
+| Lego 8K | 29.22 | 29.49 | **29.80** | +0.31 (+0.38 / +0.24) | +0.58 | 0.9436 / 0.9464 / 0.9474 | 0.0657 / 0.0585 / 0.0582 |
+| Chair 8K | 33.57 | 33.69 | **33.82** | +0.13 (+0.20 / +0.06) | +0.25 | 0.9762 / 0.9774 / 0.9769 | 0.0324 / 0.0288 / 0.0291 |
+| Ficus 8K | 30.91 | 31.33 | **31.55** | +0.22 (+0.15 / +0.28) | +0.63 | 0.9794 / 0.9796 / 0.9799 | 0.0199 / 0.0201 / 0.0207 |
+
+- At full length cosine-20 is ahead of the cap rule: **+0.17 dB mean, 5/6 pairs, and 10/12 individual seeds**; the
+  fast screen (+0.05) understated it. It turns the Chair 4K tie with 3DGS into +0.43 dB.
+- vs 3DGS at 4K / 8K: PSNR 6/6, SSIM 6/6, LPIPS 5/6 (Ficus 8K 0.0207 vs 0.0199), mean +0.63 dB.
+- Training was ~1 min shorter per run than the cap runs (5.5–8.1 vs 5.9–9.2 min; different nights, same laptop):
+  relocating little late in training means fewer re-initialised primitives to settle.
+- It has no per-budget count to tune, which makes it easier to justify than the ~200 cap. But it was picked from a
+  screen on these same budgets, so it still needs the held-out budgets (3K / 6K / 16K) and the 1K / 2K budgets at
+  full length: queued at 11:29 (`output/full_cos20_heldout_1212.log`, then `output/full_cos20_small_1212.log`;
+  ~3.5 h in total).
