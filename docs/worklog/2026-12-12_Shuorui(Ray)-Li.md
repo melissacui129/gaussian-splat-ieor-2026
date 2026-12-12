@@ -124,5 +124,67 @@ the budget at which ours reaches the same PSNR / LPIPS (scratch script `match.py
   relocating little late in training means fewer re-initialised primitives to settle.
 - It has no per-budget count to tune, which makes it easier to justify than the ~200 cap. But it was picked from a
   screen on these same budgets, so it still needs the held-out budgets (3K / 6K / 16K) and the 1K / 2K budgets at
-  full length: queued at 11:29 (`output/full_cos20_heldout_1212.log`, then `output/full_cos20_small_1212.log`;
-  ~3.5 h in total).
+  full length: run 11:29–15:20 (section 5).
+
+## 5. Cosine-20 at all budgets: held-out 3K / 6K / 16K and 1K / 2K (full 7K protocol, seeds 0 and 1)
+
+Same script with `BUDGETS="3000 6000 16000"` then `BUDGETS="1000 2000"` (logs `output/full_cos20_heldout_1212.log`,
+`output/full_cos20_small_1212.log`). All 30 runs finished, none failed; with section 4, cosine-20 now has 42 runs
+(3 scenes × 7 budgets × 2 seeds). 2-seed means; cap = the ~200 rule (1K / 2K: `code8_xyz4_r10`; 3K / 6K / 16K:
+`code8_xyz4_cap200`).
+
+| | 3DGS | cap rule | **cosine-20** | cos − cap (s0 / s1) | cos − 3DGS (s0 / s1) | SSIM 3DGS / cos | LPIPS 3DGS / cap / cos | cos train min |
+|---|---|---|---|---|---|---|---|---|
+| Lego 1K | 24.49 | 25.32 | **25.32** | +0.01 (+0.01 / +0.00) | +0.83 | 0.8632 / 0.8793 | 0.1613 / 0.1330 / 0.1324 | 4.7 |
+| Chair 1K | 28.32 | 29.28 | **29.65** | +0.38 (+0.55 / +0.20) | +1.33 | 0.9331 / 0.9439 | 0.0889 / 0.0679 / 0.0668 | 4.6 |
+| Ficus 1K | 25.34 | 25.15 | **25.57** | +0.43 (+0.11 / +0.74) | +0.23 | 0.9364 / 0.9416 | 0.0733 / 0.0578 / 0.0585 | 4.8 |
+| Lego 2K | 25.85 | 26.94 | **27.04** | +0.10 (+0.06 / +0.13) | +1.19 | 0.8932 / 0.9068 | 0.1295 / 0.1067 / 0.1058 | 5.5 |
+| Chair 2K | 30.33 | 31.02 | **31.12** | +0.10 (+0.05 / +0.15) | +0.79 | 0.9517 / 0.9577 | 0.0646 / 0.0519 / 0.0508 | 5.3 |
+| Ficus 2K | 27.19 | 27.89 | **28.05** | +0.17 (+0.12 / +0.21) | +0.86 | 0.9569 / 0.9626 | 0.0492 / 0.0392 / 0.0390 | 5.7 |
+| Lego 3K | 26.73 | 27.78 | **27.76** | −0.02 | +1.03 (+1.30 / +0.77) | 0.9092 / 0.9190 | 0.1102 / 0.0921 / 0.0934 | 5.8 |
+| Chair 3K | 31.36 | 31.41 | **31.98** | +0.57 | +0.61 (+0.69 / +0.53) | 0.9609 / 0.9644 | 0.0531 / 0.0455 / 0.0437 | 5.9 |
+| Ficus 3K | 28.31 | 29.50 | **29.74** | +0.24 | +1.43 (+1.81 / +1.06) | 0.9664 / 0.9721 | 0.0374 / 0.0301 / 0.0293 | 5.3 |
+| Lego 6K | 28.46 | 29.03 | **29.32** | +0.29 | +0.86 (+0.86 / +0.86) | 0.9341 / 0.9409 | 0.0780 / 0.0684 / 0.0663 | 7.0 |
+| Chair 6K | 32.97 | 32.90 | **33.11** | +0.21 | +0.14 (+0.58 / −0.30) | 0.9725 / 0.9728 | 0.0375 / 0.0340 / 0.0340 | 7.4 |
+| Ficus 6K | 30.69 | 31.08 | **31.16** | +0.08 | +0.46 (+0.01 / +0.92) | 0.9779 / 0.9780 | 0.0218 / 0.0215 / 0.0228 | 7.1 |
+| Lego 16K | 30.98 | 30.79 | **31.19** | +0.40 | +0.21 (+0.09 / +0.32) | 0.9616 / 0.9622 | 0.0422 / 0.0417 / 0.0398 | 13.9 |
+| Chair 16K | 34.84 | 34.91 | **35.14** | +0.23 | +0.31 (+0.41 / +0.20) | 0.9832 / 0.9835 | 0.0225 / 0.0207 / 0.0205 | 13.0 |
+| Ficus 16K | 31.25 | 32.10 | **32.25** | +0.15 | +1.01 (+0.85 / +1.16) | 0.9816 / 0.9823 | 0.0169 / 0.0170 / 0.0176 | 10.8 |
+
+Over all 21 (scene, budget) pairs, cosine-20 vs capped 3DGS at equal primitive count:
+- **PSNR 21/21, SSIM 21/21, LPIPS 18/21; mean +0.72 dB, smallest +0.14 dB (Chair 6K).** Per seed, PSNR 39/42.
+  The three LPIPS losses are all Ficus at 6K–16K (0.0228 vs 0.0218, 0.0207 vs 0.0199, 0.0176 vs 0.0169).
+- On the held-out budgets 3K / 6K / 16K: PSNR 9/9, SSIM 9/9, LPIPS 7/9, mean +0.67 dB (cap rule there: 7/9, 8/9,
+  8/9, +0.43 dB).
+- vs the cap rule: +0.21 dB mean, ahead in 19/21 pairs (behind at Ficus 4K −0.24 and Lego 3K −0.02). Every pair where
+  the cap rule lost to 3DGS is now a win: Lego 16K −0.19 → +0.21, Ficus 1K −0.20 → +0.23, Chair 6K −0.07 → +0.14.
+- **Cosine-20 replaces the cap rule as the main model.** It has no per-budget count to tune; its only settings
+  (start fraction 20%, cosine shape) were picked from the 4K / 8K fast screen, and it holds on the five budgets not
+  used to pick it.
+- Training at 16K is slower than for the cap rule (13–14 min vs ~11 min): more primitives are moved early on.
+
+### Primitives needed to match 3DGS, cosine-20
+
+Same interpolation as section 3 (scratch `match_cos.py`), ours = cosine-20 at all 7 budgets:
+
+| 3DGS budget | Lego PSNR / LPIPS | Chair PSNR / LPIPS | Ficus PSNR / LPIPS |
+|---|---|---|---|
+| 1K | <1× / <1× | <1× / <1× | <1× / <1× |
+| 2K | 0.62× / 0.54× | 0.69× / 0.55× | 0.79× / 0.69× |
+| 3K | 0.59× / 0.59× | 0.75× / 0.60× | 0.71× / 0.71× |
+| 4K | 0.65× / 0.67× | 0.76× / 0.64× | 0.72× / 0.74× |
+| 6K | 0.66× / 0.72× | 0.92× / 0.75× | 0.75× / 1.14× |
+| 8K | 0.71× / 0.77× | 0.90× / 0.82× | 0.64× / 1.19× |
+| 16K | 0.90× / 0.91× | 0.85× / 0.86× | 0.40× / >1× |
+
+- **At 2K–4K ours matches 3DGS quality with 21–46% fewer primitives on all three scenes** (PSNR and LPIPS alike).
+  From 6K up the saving by PSNR is 8–36% (Ficus 16K: 60%, 0.40×), while Ficus LPIPS from 6K up is the
+  one case where ours needs more primitives than 3DGS.
+- Chair now saves primitives too (it needed ~1× under the cap rule from 3K up).
+- Bytes: ours stores 69 numbers per primitive vs 59 (+17%), so e.g. 0.65× primitives ≈ 0.76× stored numbers.
+
+### Caveats (unchanged)
+
+- Three scenes only (Lego, Chair, Ficus); the model was developed on them. A held-out scene needs a download.
+- Speed: ours trains 4–12× slower (4.6–13.9 min vs ~1.2 min) and renders 4–13× slower (render-time table in the
+  Dec 11 worklog). The advantage is quality per primitive, not speed.
