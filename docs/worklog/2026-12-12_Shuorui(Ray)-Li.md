@@ -58,6 +58,47 @@ full-protocol, 2-seed results, and test it on held-out budgets (section 3). Cosi
 Only Lego / Chair / Ficus are on the laptop, so budgets the rule was not tuned on stand in for a held-out scene.
 `scripts/full_heldout_budgets_2026-12-12.sh` with `NAME=code8_xyz4_cap200 RULE="--relocate_frac 0.10
 --relocate_max 200"` (relocation 6.7% at 3K, 3.3% at 6K, 1.25% at 16K), against capped 3DGS
-(`scripts/run_kerbl_local.sh 3k 6k 16k`, seeds 0 and 1). Started 06:05.
+(`scripts/run_kerbl_local.sh 3k 6k 16k`, seeds 0 and 1). 06:05–10:01, all 36 runs finished, none failed.
+2-seed means; in brackets ours − 3DGS per seed.
 
-(results pending)
+| | 3DGS capped PSNR | ours PSNR | ours − 3DGS (s0 / s1) | SSIM 3DGS / ours | LPIPS 3DGS / ours | ours train min |
+|---|---|---|---|---|---|---|
+| Lego 3K | 26.73 | **27.78** | +1.05 (+1.25 / +0.86) | 0.9092 / 0.9199 | 0.1102 / 0.0921 | 5.3 |
+| Chair 3K | 31.36 | **31.41** | +0.04 (−0.02 / +0.11) | 0.9609 / 0.9620 | 0.0531 / 0.0455 | 5.7 |
+| Ficus 3K | 28.31 | **29.50** | +1.19 (+0.88 / +1.51) | 0.9664 / 0.9710 | 0.0374 / 0.0301 | 5.0 |
+| Lego 6K | 28.46 | **29.03** | +0.57 (+0.53 / +0.60) | 0.9341 / 0.9395 | 0.0780 / 0.0684 | 6.6 |
+| Chair 6K | 32.97 | 32.90 | −0.07 (+0.03 / −0.18) | 0.9725 / 0.9727 | 0.0375 / 0.0340 | 6.7 |
+| Ficus 6K | 30.69 | **31.08** | +0.39 (−0.04 / +0.82) | 0.9779 / 0.9782 | 0.0218 / 0.0215 | 7.4 |
+| Lego 16K | 30.98 | 30.79 | −0.19 (−0.22 / −0.17) | 0.9616 / 0.9601 | 0.0422 / 0.0417 | 11.1 |
+| Chair 16K | 34.84 | **34.91** | +0.07 (+0.06 / +0.09) | 0.9832 / 0.9834 | 0.0225 / 0.0207 | 11.2 |
+| Ficus 16K | 31.25 | **32.10** | +0.85 (+0.71 / +1.00) | 0.9816 / 0.9824 | 0.0169 / 0.0170 | 10.3 |
+
+- **On budgets the rule was not tuned on, ours beats capped 3DGS in PSNR 7/9, SSIM 8/9, LPIPS 8/9; mean +0.43 dB**
+  (tuned budgets: 10/12, 12/12, 11/12, +0.57 dB). The rule carries over, slightly weaker.
+- Losses: Lego 16K (−0.19 dB, both seeds, and SSIM), Chair 6K (−0.07, a tie), LPIPS at Ficus 16K (0.0170 vs
+  0.0169, a tie). Lego 16K is the first budget where Lego loses: the advantage on Lego shrinks steadily with budget
+  (+1.1 at 2K → +0.3 at 8K → −0.2 at 16K). Ficus keeps a large lead at every budget from 2K; Chair is level from 3K.
+- 3DGS trains in ~1.2 min at every budget here (16K: 71 s); ours takes 5–11 min.
+
+### Primitives needed to match 3DGS
+
+The project goal is "significantly fewer distributions at the same quality". All 7 budgets (1, 2, 3, 4, 6, 8, 16K)
+now have 2-seed runs of both methods, so for each 3DGS budget I interpolate (log-linear in budget, 2-seed means)
+the budget at which ours reaches the same PSNR / LPIPS (scratch script `match.py`, not committed):
+
+| 3DGS budget | Lego PSNR / LPIPS | Chair PSNR / LPIPS | Ficus PSNR / LPIPS |
+|---|---|---|---|
+| 2K | 0.63× / 0.55× | 0.76× / 0.58× | 0.84× / 0.69× |
+| 3K | 0.61× / 0.61× | 0.95× / 0.63× | 0.74× / 0.72× |
+| 4K | 0.66× / 0.66× | 1.00× / 0.70× | 0.77× / 0.77× |
+| 6K | 0.73× / 0.73× | 1.03× / 0.80× | 0.66× / 0.96× |
+| 8K | 0.84× / 0.81× | 0.96× / 0.82× | 0.61× / 1.05× |
+| 16K | >1× / 0.98× | 0.96× / 0.86× | 0.46× / >1× |
+
+(At 1K ours is above 3DGS on Lego and Chair, so the ratio is <1× but cannot be interpolated; Ficus 1K needs 1.05×.)
+
+- At 2K–6K ours reaches 3DGS quality with **25–40% fewer primitives on Lego and Ficus**, and with 20–40% fewer by
+  LPIPS on Chair (PSNR on Chair: about the same count from 3K up).
+- The saving shrinks with budget on Lego (none left at 16K) and Chair; Ficus PSNR is the exception (0.46× at 16K).
+- In stored numbers per primitive ours is 69 vs 59 (+17%), so in bytes the saving is smaller (e.g. 0.63× primitives
+  ≈ 0.74× numbers).
