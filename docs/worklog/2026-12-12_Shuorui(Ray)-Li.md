@@ -183,8 +183,35 @@ Same interpolation as section 3 (scratch `match_cos.py`), ours = cosine-20 at al
 - Chair now saves primitives too (it needed ~1× under the cap rule from 3K up).
 - Bytes: ours stores 69 numbers per primitive vs 59 (+17%), so e.g. 0.65× primitives ≈ 0.76× stored numbers.
 
+## 6. Render speed of the final model (all budgets, same laptop, back to back)
+
+Ours: `scripts/bench_render.py --prep cuda --glob "output/full/code8_xyz4_cos20/*_s0"` (warm-up + 2 timed passes
+over the 200 test views, median ms per frame; `output/bench_render_cos20_1212_cuda.json`), finished 18:36.
+3DGS: `scripts/kerbl_stats.py` re-run on the 3K / 6K / 16K seed-0 models right after (18:36–18:40; saved as
+`stats_20261212b.json`, the training-time `stats.json` left in place); 1K / 2K / 4K / 8K from the Dec 12 morning
+re-measurement (`stats_20261212.json`).
+
+| ms per frame (Lego / Chair / Ficus) | 1K | 2K | 3K | 4K | 6K | 8K | 16K |
+|---|---|---|---|---|---|---|---|
+| 3DGS capped | 0.70 / 0.74 / 0.59 | 0.87 / 0.76 / 0.77 | 0.85 / 0.67 / 0.67 | 0.84 / 0.72 / 0.80 | 0.88 / 0.83 / 0.72 | 0.79 / 0.85 / 0.70 | 1.23 / 0.99 / 0.80 |
+| ours, final | 3.10 / 3.13 / 2.90 | 4.09 / 4.10 / 3.94 | 5.11 / 5.07 / 5.00 | 5.63 / 5.90 / 6.17 | 7.21 / 7.70 / 8.51 | 7.91 / 8.26 / 9.99 | 12.26 / 13.79 / 16.75 |
+| ours / 3DGS | 4.2–4.9× | 4.7–5.4× | 6.0–7.6× | 6.7–8.2× | 8.2–11.9× | 9.7–14.3× | 10–21× |
+
+- The final model renders at the same speed as the cap-rule models (Dec 11: 2.7–3.4 ms at 1K, 8.9–10.2 at 8K): the
+  relocation rule changes where primitives sit, not the per-frame work. Preparation (tile setup) is 1.1–1.9 ms of it.
+- Ours stays 4–21× slower than 3DGS and the gap widens with the primitive count (per-sample network evaluation grows
+  with the candidates per pixel). Still 60–340 frames per second at 400×400.
+
+## 7. Figures for the PR (`results/2026-12-12_final/`)
+
+- `psnr_lpips_vs_3dgs.png` (`scripts/plot_final_vs_3dgs.py`): PSNR and LPIPS vs primitive count per scene,
+  1K–16K, 2-seed means with seed range; 3DGS capped, ours on Dec 7 (code8 + position lr ×4) and ours final.
+- `views_{1k,2k,16k}_seed0.png` (`scripts/montage_vs_3dgs.py --variant code8_xyz4_cos20`): ground truth | 3DGS |
+  ours on the test view with the median PSNR difference among our saved renders (not picked by hand). At 1K ours
+  is visibly sharper on Lego (studs, tracks) and Chair (fabric pattern).
+
 ### Caveats (unchanged)
 
 - Three scenes only (Lego, Chair, Ficus); the model was developed on them. A held-out scene needs a download.
-- Speed: ours trains 4–12× slower (4.6–13.9 min vs ~1.2 min) and renders 4–13× slower (render-time table in the
-  Dec 11 worklog). The advantage is quality per primitive, not speed.
+- Speed: ours trains 4–12× slower (4.6–13.9 min vs ~1.2 min) and renders 4–21× slower (section 6). The advantage
+  is quality per primitive, not speed.
