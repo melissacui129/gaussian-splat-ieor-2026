@@ -223,7 +223,7 @@ wave B.) 2-seed means (seeds 0, 1) for every model; 3DGS = paper code capped at 
 | Ficus 8K | 30.91 | 31.42 | **31.33** | +0.42 (+0.31 / +0.53) | 0.9794 / 0.9796 | 0.0199 / 0.0201 |
 
 - **Ours beats capped 3DGS at equal primitive count in PSNR 10/12, SSIM 12/12, LPIPS 11/12** (the misses: Chair 4K
-  −0.01 dB, a tie; Ficus 1K −0.20 dB; LPIPS Ficus 8K 0.0201 vs 0.0199). Mean PSNR gain +0.63 dB.
+  −0.01 dB, a tie; Ficus 1K −0.20 dB; LPIPS Ficus 8K 0.0201 vs 0.0199). Mean PSNR gain +0.57 dB.
 - The ~200 cap removes the 8K loss of 10% relocation (Chair 8K 32.63 → 33.69, Ficus 8K 30.97 → 31.33) and adds
   +0.6 dB at Ficus 4K. vs the old 2% model it is about level at 8K (−0.09 to +0.04) and better at 1K–4K.
 - Caveat: the cap (~200) was chosen after seeing the 10% runs on these same three scenes, so it is a tuned
