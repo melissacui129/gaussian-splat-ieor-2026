@@ -128,14 +128,17 @@ def carve_init(train, n_init, bound=1.5, n_samples=400_000, device="cuda"):
 def evaluate(model, views, bg, out_dir, samples, max_hits, n_save=5, renderer="patch", precision="ieee",
              backend="triton"):
     from lpipsPyTorch.modules.lpips import LPIPS
+    from gaussian_renderer.factorized_tiles import prepare_static, prepare_fast
+    from gaussian_renderer.factorized_prep_cuda import prepare_cuda
     lp = LPIPS("vgg", "0.1").to(bg.device).eval()
     os.makedirs(os.path.join(out_dir, "renders"), exist_ok=True)
+    static = prepare_static(model) if renderer == "tiles" else None
     rows, times = [], []
     agg = {"candidates": 0, "hits": 0, "truncated": 0, "rays": 0}
     for i, v in enumerate(views):
         torch.cuda.synchronize(); t = time.perf_counter()
         if renderer == "tiles":
-            prep = prepare_tiles(model, v["cam"])
+            prep = prepare_cuda(static, v["cam"]) if backend == "cuda" else prepare_fast(static, v["cam"])
             img = tile_renderer(backend)(*prep, v["cam"], bg, samples, 0.0, precision=precision)
             st = {"candidates": int(prep[2][-1]) * TILE * TILE, "hits": 0, "truncated": 0,
                   "rays": v["cam"].W * v["cam"].H}       # candidates = tile entries x pixels per tile
