@@ -120,8 +120,11 @@ def render_tiles_cuda(prim, tile_prims, ranges, tiles_xy, cam, bg, samples=8, ji
     if not ft.T_MIN > 0:
         raise ValueError("render_tiles_cuda requires T_MIN > 0 (3DGS early stop)")
     ntx, nty = tiles_xy
-    cam_v = [float(x) for x in cam.center.tolist()] + [float(x) for x in cam.R.reshape(-1).tolist()] + \
-            [float(cam.fx), float(cam.fy)]
+    cam_v = getattr(cam, "_cam_v", None)
+    if cam_v is None:
+        cam_v = [float(x) for x in cam.center.tolist()] + [float(x) for x in cam.R.reshape(-1).tolist()] + \
+                [float(cam.fx), float(cam.fy)]
+        cam._cam_v = cam_v
     params = [prim[k] for k in PARAM_NAMES[:-1]]
     params.append(prim["cw"] if "cw" in prim else torch.zeros(1, device=bg.device))
     params.append(prim["beta"] if "beta" in prim else torch.zeros(0, device=bg.device))   # learnable 2D profile
