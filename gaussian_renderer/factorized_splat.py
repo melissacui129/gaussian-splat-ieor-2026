@@ -174,7 +174,7 @@ def render_block(model, cam, rect, bg, samples=8, max_hits=64, cull=True, train=
     alpha = (1 - torch.exp(-tau)).clamp(max=0.999)                       # (P,)
 
     # view-dependent colour (spherical harmonics), as in 3DGS
-    feats = torch.cat([model.p["f_dc"], model.p["f_rest"]], 1)[prim].transpose(1, 2)  # (P,3,16)
+    feats = torch.cat([model.p["f_dc"], model.sh_rest()], 1)[prim].transpose(1, 2)  # (P,3,16)
     dirs = model.p["xyz"][prim] - o[ray]
     dirs = dirs / dirs.norm(dim=-1, keepdim=True)
     rgb = (eval_sh(model.active_sh_degree, feats, dirs) + 0.5).clamp_min(0)

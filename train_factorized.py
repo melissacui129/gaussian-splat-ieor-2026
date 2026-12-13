@@ -217,6 +217,13 @@ def main():
     ap.add_argument("--relocate_frac", type=float, default=0.0,
                     help="at a full budget, remove up to this fraction of the lowest-opacity primitives at each "
                          "densification step to make room for the highest-gradient candidates (not in 3DGS)")
+    ap.add_argument("--relocate_max", type=int, default=0,
+                    help="cap on the number of primitives relocated per densification step (0: no cap); "
+                         "the fraction used is min(relocate fraction, relocate_max / N). 2026-12-12")
+    ap.add_argument("--relocate_decay", choices=["none", "linear", "cosine"], default="none",
+                    help="decay the relocation fraction over training from --relocate_frac (at densify_from) to "
+                         "--relocate_frac_end (at the last iteration). 2026-12-12")
+    ap.add_argument("--relocate_frac_end", type=float, default=0.0)
     ap.add_argument("--relocate_gap", type=int, default=0,
                     help="no relocation for this many iterations after an opacity reset (scaled by "
                          "--schedule_scale): right after a reset every opacity is ~0.01, so 'lowest opacity' "
@@ -229,6 +236,14 @@ def main():
     ap.add_argument("--init", choices=["random", "carve"], default="random",
                     help="Blender scenes: random points in [-1.3, 1.3]^3 as 3DGS, or space carving")
     ap.add_argument("--opacity_lr", type=float, default=0.05)
+    ap.add_argument("--xyz_lr_scale", type=float, default=1.0,
+                    help="multiplies the 3DGS position learning rate (1.6e-4 -> 1.6e-6 x extent); 2026-12-07")
+    ap.add_argument("--xyz_lr_max_steps", type=int, default=0,
+                    help="iterations over which the position learning rate decays from its initial to its final "
+                         "value (0 = the run length, --iterations). 3DGS uses 30000 whatever the run length, so "
+                         "a 7K 3DGS run ends at 34%% of the initial rate; 30000 reproduces that (scaled by "
+                         "--schedule_scale). 2026-12-07")
+    ap.add_argument("--scaling_lr", type=float, default=5e-3, help="log-scale learning rate (3DGS: 5e-3)")
     ap.add_argument("--min_scale_rel", type=float, default=2e-4,
                     help="floor on primitive scales, as a fraction of the scene extent (numerical stability "
                          "of very thin primitives; see LocalFactorizedModel.min_scale). 0 disables")
@@ -242,6 +257,27 @@ def main():
                          "starting at the Gaussian (beta = 2); extension beyond the proposal's Gaussian p2D. "
                          "CUDA tiles backend only")
     ap.add_argument("--profile_lr", type=float, default=0.01, help="raw profile parameter (beta = 2 at 0)")
+    ap.add_argument("--code_dim", type=int, default=0,
+                    help="> 0: each primitive stores a code of this size and one shared linear decoder makes "
+                         "its network weights (scene/factorized_local.py); 0: private weights")
+    ap.add_argument("--code_lr", type=float, default=5e-3, help="per-primitive codes (--code_dim)")
+    ap.add_argument("--code_sh", action="store_true",
+                    help="decode the higher-order SH coefficients (view-dependent colour, 45 numbers) from the "
+                         "per-primitive code with a shared linear map instead of storing them (needs --code_dim); "
+                         "2026-12-11")
+    ap.add_argument("--sh_dec_lr", type=float, default=2.5e-5,
+                    help="shared SH decoder (--code_sh); one step moves every decoded coefficient by about "
+                         "lr * |code|_1 ~ 6 lr, so 2.5e-5 is close to 3DGS's f_rest rate 1.25e-4")
+    ap.add_argument("--noise_lr", type=float, default=0.0,
+                    help="> 0: after every step, perturb positions as in 3DGS-MCMC (Kheradmand et al. 2024): "
+                         "x += Sigma @ eps * noise_lr * position_lr * sigmoid(100 (0.005 - opacity)), eps ~ N(0, I), "
+                         "Sigma = R S^2 R^T, so nearly transparent primitives explore and opaque ones stay; MCMC uses "
+                         "5e5. Paused within --relocate_gap after an opacity reset (every opacity is low then). "
+                         "2026-12-11")
+    ap.add_argument("--opacity_reg", type=float, default=0.0,
+                    help="loss += this * mean opacity (3DGS-MCMC: 0.01); 2026-12-11")
+    ap.add_argument("--scale_reg", type=float, default=0.0,
+                    help="loss += this * mean primitive scale (3DGS-MCMC: 0.01); 2026-12-11")
     ap.add_argument("--test_every", type=int, default=1, help="score every k-th test view")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--schedule_scale", type=float, default=1.0,
@@ -260,6 +296,7 @@ def main():
         if args.opacity_reset_interval:
             args.opacity_reset_interval = max(1, round(args.opacity_reset_interval * args.schedule_scale))
         args.relocate_gap = round(args.relocate_gap * args.schedule_scale)
+        args.xyz_lr_max_steps = round(args.xyz_lr_max_steps * args.schedule_scale)
 
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     dev = "cuda"
@@ -291,7 +328,7 @@ def main():
         raise SystemExit("--profile needs --renderer tiles, --backend cuda (or torch) and exact attention")
     model = LocalFactorizedModel(args.sh_degree, args.d_qk, args.hidden, args.z_bins,
                                  args.attention, args.rf_features, dev, color_uv=args.color_uv,
-                                 profile=args.profile)
+                                 profile=args.profile, code_dim=args.code_dim, code_sh=args.code_sh)
     model.backend, model.kernel_precision = args.backend, args.kernel_precision
     model.min_scale = args.min_scale_rel * extent
     if blender and args.init == "random":
@@ -310,12 +347,15 @@ def main():
         log(f"init: {xyz.shape[0]} SfM points")
     model.init_from_points(xyz, rgb)
 
-    xyz_lr = get_expon_lr_func(1.6e-4 * extent, 1.6e-6 * extent, max_steps=args.iterations)
-    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": 5e-3, "opacity": args.opacity_lr,
+    xyz_lr = get_expon_lr_func(1.6e-4 * extent * args.xyz_lr_scale, 1.6e-6 * extent * args.xyz_lr_scale,
+                               max_steps=args.xyz_lr_max_steps or args.iterations)
+    lrs = {"xyz": xyz_lr(0), "rotation": 1e-3, "scaling": args.scaling_lr, "opacity": args.opacity_lr,
            "f_dc": 2.5e-3, "f_rest": 2.5e-3 / 20}
     lrs.update({n: args.attn_lr for n in ("qw1", "qb1", "qw2", "qb2", "kw1", "kb1", "kw2", "kb2")})
     lrs["cw"] = args.color_lr
     lrs["profile"] = args.profile_lr
+    lrs.update(code=args.code_lr, dec_w=args.attn_lr, dec_b=args.attn_lr)   # --code_dim only
+    lrs.update(sh_w=args.sh_dec_lr, sh_b=args.sh_dec_lr)                     # --code_sh only
 
     start_it, ema, prior_seconds = 1, None, 0.0
     if ckpt is not None:
@@ -353,6 +393,18 @@ def main():
         os.replace(tmp, ckpt_path)
 
     densify_until = int(args.densify_until * args.iterations)
+
+    def relocate_frac_at(it):
+        """Relocation fraction at the densification step of iteration `it`: --relocate_frac, decayed over
+        training to --relocate_frac_end (--relocate_decay), then capped at --relocate_max primitives."""
+        f = args.relocate_frac
+        if args.relocate_decay != "none":
+            p = min(max((it - args.densify_from) / max(args.iterations - args.densify_from, 1), 0.0), 1.0)
+            w = 1.0 - p if args.relocate_decay == "linear" else 0.5 * (1.0 + math.cos(math.pi * p))
+            f = args.relocate_frac_end + (args.relocate_frac - args.relocate_frac_end) * w
+        if args.relocate_max:
+            f = min(f, (args.relocate_max + 0.5) / max(model.N, 1))   # +0.5: int(f * N) == relocate_max
+        return f
 
     def relocate_allowed(it):
         """False within --relocate_gap iterations after the last opacity reset before `it` (resets happen
@@ -397,6 +449,10 @@ def main():
             gt = v["img"][ty * TILE: ty * TILE + img.shape[0], tx * TILE: tx * TILE + img.shape[1]].float() / 255.0
         pred, gtp = img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]
         loss = (1 - args.lambda_dssim) * l1_loss(pred, gtp) + args.lambda_dssim * (1 - ssim(pred, gtp))
+        if args.opacity_reg:
+            loss = loss + args.opacity_reg * model.opacities().mean()
+        if args.scale_reg:
+            loss = loss + args.scale_reg * model.scales().mean()
         model.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if it < densify_until:
@@ -407,6 +463,13 @@ def main():
             else:
                 model.add_densification_stats(st["hit_prims"], radii=st["radii"])
         model.optimizer.step()
+        if args.noise_lr > 0 and relocate_allowed(it):
+            with torch.no_grad():     # 3DGS-MCMC position noise (see --noise_lr)
+                R, sc = model.rotmats(), model.scales()
+                cov = R @ torch.diag_embed(sc * sc) @ R.transpose(1, 2)
+                gate = torch.sigmoid(100.0 * (0.005 - model.opacities()))                 # (N,1)
+                eps = torch.randn_like(model.p["xyz"]) * gate * (args.noise_lr * xyz_lr(it))
+                model.p["xyz"].add_(torch.bmm(cov, eps[..., None]).squeeze(-1))
 
         # 3DGS schedule (train.py): densify every interval after densify_from, until densify_until;
         # world-size (and optional screen-size) pruning only after the first opacity reset
@@ -418,7 +481,7 @@ def main():
                                     grad_threshold=args.densify_grad_threshold
                                     if args.densify_rule == "threshold" else None,
                                     max_screen_size=args.max_screen_size if (late and args.max_screen_size) else None,
-                                    relocate_frac=args.relocate_frac if relocate_allowed(it) else 0.0)
+                                    relocate_frac=relocate_frac_at(it) if relocate_allowed(it) else 0.0)
             if it % 500 == 0 or model.N != n_before:
                 log(f"[{it}] densify/prune: {n_before} -> {model.N} primitives")
         if it < densify_until and args.opacity_reset_interval and (
@@ -454,7 +517,10 @@ def main():
                train_minutes=train_min, peak_train_MiB=peak_mib, iterations=args.iterations,
                width=test[0]["cam"].W, height=test[0]["cam"].H, culling_check_max_abs_diff=diff,
                gpu=torch.cuda.get_device_name(), hidden=args.hidden, d_qk=args.d_qk, z_bins=args.z_bins,
-               samples=args.samples)
+               samples=args.samples, code_dim=args.code_dim, code_sh=args.code_sh,
+               relocate_frac=args.relocate_frac, relocate_max=args.relocate_max,
+               relocate_decay=args.relocate_decay, relocate_frac_end=args.relocate_frac_end,
+               shared_parameters=sum(v.numel() for v in model.shared.values()))
     if model.profile:                 # distribution of the learned 2D-profile exponents
         b = model.betas().detach()
         res.update(profile=True, beta_quantiles={f"q{int(100 * q)}": round(torch.quantile(b, q).item(), 3)
