@@ -68,6 +68,7 @@ def prepare(model, cam):
     if getattr(model, "profile", False):
         prim["beta"] = model.betas()                     # (N,) learnable 2D-profile exponents
     with torch.no_grad():
+        N = model.N
         ntx, nty = math.ceil(cam.W / TILE), math.ceil(cam.H / TILE)
         vis, tx0, tx1, ty0, ty1, radius = _tile_rects(model, cam)
         prim["radii"] = radius          # screen half-size (px), for the densification statistics
@@ -78,14 +79,17 @@ def prepare(model, cam):
         tx0, tx1, ty0, ty1 = tx0[pid], tx1[pid], ty0[pid], ty1[pid]
         w, h = tx1 - tx0 + 1, ty1 - ty0 + 1
         cnt = w * h
-        tp = pid.repeat_interleave(cnt)
-        k = torch.arange(int(cnt.sum()), device=pid.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt)
-        ww = w.repeat_interleave(cnt)
-        tile = (ty0.repeat_interleave(cnt) + k // ww) * ntx + tx0.repeat_interleave(cnt) + k % ww
+        total = int(cnt.sum())
+        tp = pid.repeat_interleave(cnt, output_size=total)
+        k = torch.arange(total, device=pid.device) - torch.repeat_interleave(
+            torch.cumsum(cnt, 0) - cnt, cnt, output_size=total)
+        ww = w.repeat_interleave(cnt, output_size=total)
+        tile = (ty0.repeat_interleave(cnt, output_size=total) + k // ww) * ntx + \
+            tx0.repeat_interleave(cnt, output_size=total) + k % ww
         depth = (model.p["xyz"] @ cam.R + cam.T)[:, 2]
-        order = torch.argsort(depth[tp], stable=True)                  # by depth ...
-        tp, tile = tp[order], tile[order]
-        order = torch.argsort(tile, stable=True)                       # ... within each tile
+        rank = torch.empty(N, dtype=torch.int64, device=pid.device)
+        rank[torch.argsort(depth, stable=True)] = torch.arange(N, device=pid.device)
+        order = torch.argsort(tile * N + rank[tp])          # unique keys: (tile, depth rank, ties by prim id)
         tile_prims = tp[order].contiguous()
         counts = torch.bincount(tile[order], minlength=ntx * nty)
         ranges = torch.zeros(ntx * nty + 1, dtype=torch.int64, device=pid.device)
