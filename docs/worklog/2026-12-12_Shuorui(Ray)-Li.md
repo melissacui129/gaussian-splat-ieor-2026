@@ -210,6 +210,38 @@ re-measurement (`stats_20261212.json`).
   ours on the test view with the median PSNR difference among our saved renders (not picked by hand). At 1K ours
   is visibly sharper on Lego (studs, tracks) and Chair (fabric pattern).
 
+## 8. Sensitivity to the cosine start fraction (fast protocol, seed 0)
+
+`scripts/screen_cos_frac_2026-12-12.sh`, 18:41–20:09: start fraction 10%, 30%, 40% (cosine decay to 0) at 1K / 4K /
+8K, next to the existing 20% runs (`output/fast/d_cos20`). One retry (d_cos40, 19:58; cause not recorded, stderr
+empty); all 9 runs of each variant finished. PSNR:
+
+| | 10% | **20%** | 30% | 40% | cap rule (10%, ≤200) |
+|---|---|---|---|---|---|
+| Lego 1K | 24.46 | 24.79 | 24.59 | 24.77 | 24.50 |
+| Chair 1K | 28.89 | 29.05 | 29.04 | 29.00 | 29.07 |
+| Ficus 1K | 25.19 | 24.96 | 25.20 | 24.87 | 25.08 |
+| Lego 4K | 27.47 | 27.64 | 27.62 | 27.55 | 27.38 |
+| Chair 4K | 31.51 | 31.55 | 31.60 | 31.52 | 31.48 |
+| Ficus 4K | 28.88 | 28.49 | 28.63 | 28.65 | 28.77 |
+| Lego 8K | 28.76 | 28.86 | 28.80 | 28.90 | 28.58 |
+| Chair 8K | 32.74 | 32.77 | 32.72 | 32.65 | 32.74 |
+| Ficus 8K | 29.74 | 30.02 | 29.70 | 30.06 | 30.10 |
+| **mean** | 28.62 | **28.68** | 28.65 | 28.67 | 28.63 |
+| vs 20% (pairs won) | −0.06 (2/9) | | −0.03 (3/9) | −0.02 (3/9) | −0.05 (4/9) |
+| mean LPIPS | 0.0669 | 0.0668 | 0.0665 | 0.0669 | 0.0669 |
+| mean train min | 2.70 | 2.85 | 2.69 | 2.62 | 2.99 |
+
+- **The rule is flat in its start fraction:** 10% to 40% are all within 0.06 dB of 20% on the mean (single-pair
+  noise ±0.4 dB) and LPIPS is the same to 0.0004. 20% has the best mean, but no fraction is clearly better or
+  worse. The gain comes from the cosine shape (relocate a lot early, almost nothing late), not from a tuned
+  fraction; 20% stays the default.
+- The fast protocol does not separate the cosine and cap rules (−0.05 here) although the full 7K protocol does
+  (+0.21 dB, 19/21 pairs, 2 seeds), possibly because the compressed 3,000-iteration schedule shortens the late phase
+  in which the two rules differ (not tested). At 1K the cap rule column is the flat-10% run (`w_reloc10`), which is
+  the same rule there. Fast screens remain useful to reject changes, less so to rank close ones.
+- Cosine runs train a little faster than the cap rule (2.6–2.9 vs 3.0 min here).
+
 ### Caveats (unchanged)
 
 - Three scenes only (Lego, Chair, Ficus); the model was developed on them. A held-out scene needs a download.
