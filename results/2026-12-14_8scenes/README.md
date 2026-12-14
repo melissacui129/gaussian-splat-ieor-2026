@@ -28,6 +28,8 @@ averages seeds 0 and 1).
 | Mic | +10.96 | +2.43 | +0.56 | -0.09 | -0.01 |
 | Ship | +0.99 | +1.12 | +1.41 | +0.78 | not run |
 
+![PSNR vs primitives, 8 scenes](psnr_vs_3dgs_8scenes.png)
+
 ## Summary
 
 - **All 8 scenes, 39 pairs:** ahead on PSNR in 35, mean +1.09 dB (median +0.77). SSIM ahead in 29, LPIPS in 32.
@@ -79,6 +81,7 @@ averages seeds 0 and 1).
 
 ## Files
 
+- `psnr_vs_3dgs_8scenes.png`: PSNR against primitives for every scene (`scripts/plot_8scenes_vs_3dgs.py`).
 - `scripts/full_queue_8scenes_2026-12-14.sh`, `scripts/full_queue_8scenes_v2_2026-12-14.sh`: the queues (v2 reordered
   at 10:41 so that every scene got 1K–8K before any 16K run).
 - Runs: `output/full/code8_xyz4_cos20/<scene>_<N>k_s0`, `output/kerbl_<scene>_melissa_<N>k` (not in git).
