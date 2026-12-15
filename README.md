@@ -30,11 +30,14 @@ All main comparisons use the NeRF Synthetic benchmark (`lego`, `chair`, `ficus`)
 ## Quickstart
 
 ### Train & Evaluate Factorized Model (4K Budget Example)
+
+This is the configuration behind `results/2026-12-12_final/` (Lego, Chair, Ficus; budgets 1K–16K; seeds 0 and 1). For another budget, set `--init_prims` and `--max_prims` both to that budget.
+
 ```bash
 python train_factorized.py -s data/nerf_synthetic/lego -m output/fact_lego_4k -w -r 2 \
     --renderer tiles --backend cuda --iterations 7000 \
-    --init_prims 2000 --max_prims 4000 \
-    --hidden 8 --d_qk 16 --z_bins 16 --samples 8 \
-    --color_uv --profile --code_dim 8 \
-    --xyz_lr_scale 4.0 --xyz_lr_max_steps 30000 \
+    --init random --init_prims 4000 --max_prims 4000 --densify_until 2.143 --seed 0 \
+    --hidden 8 --d_qk 8 --z_bins 16 \
+    --color_uv --profile --code_dim 8 --xyz_lr_scale 4 \
     --relocate_frac 0.20 --relocate_decay cosine --relocate_gap 500
+```
